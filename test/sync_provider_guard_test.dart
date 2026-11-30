@@ -30,7 +30,7 @@ void main() {
       expect(
         pattern.hasMatch(code),
         isFalse,
-        reason: '@@path 里不能通过 Provider 取 SyncService：'
+        reason: '$path 里不能通过 Provider 取 SyncService：'
             '它是单例服务，没注册进 MultiProvider，取了会抛 '
             'ProviderNotFoundException 并炸掉整个页面。请用 SyncService.instance。',
       );

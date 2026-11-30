@@ -235,6 +235,37 @@ class SyncBatch {
   ];
 }
 
+/// 把待发布事件切成若干批。
+///
+/// 独立成纯函数（无 IO）是为了能单测边界：一批最多 [maxEvents] 条、
+/// 最多 [maxBytes] 字节（单条超限时允许该批只剩这一条，否则会死循环）。
+///
+/// 一次先把所有批切好、再逐批上传，而不是边传边切：只有这样界面才能显示
+/// 「第 3/12 批」——知道还剩几批，才分得清「在慢慢传」和「卡住了」。
+/// 切批本身是纯内存计算，代价可以忽略。
+List<List<SyncEvent>> chunkSyncEvents(
+  List<SyncEvent> events, {
+  int maxEvents = 400,
+  int maxBytes = 512 * 1024,
+}) {
+  final chunks = <List<SyncEvent>>[];
+  var current = <SyncEvent>[];
+  var bytes = 0;
+  for (final event in events) {
+    final size = jsonEncode(event.toJson()).length;
+    if (current.isNotEmpty &&
+        (current.length >= maxEvents || bytes + size > maxBytes)) {
+      chunks.add(current);
+      current = <SyncEvent>[];
+      bytes = 0;
+    }
+    current.add(event);
+    bytes += size;
+  }
+  if (current.isNotEmpty) chunks.add(current);
+  return chunks;
+}
+
 /// 快照清单（与 `.db` 同目录，同名不同后缀）。
 class SnapshotManifest {
   SnapshotManifest({
@@ -327,6 +358,46 @@ class SyncPointer {
 /// 同步阶段：界面只依赖这个枚举 + 一条消息。
 enum SyncPhase { disabled, idle, syncing, needsAttention, error }
 
+/// 一次同步内部的细分进度。
+///
+/// 为什么要它：首同步（几万条历史）与增量同步都可能跑十几秒到几分钟，
+/// 只有「正在同步…」一个转圈图案时，用户分不清「在慢慢传」和「卡死了」。
+/// 这里把「第几批 / 共几批」显式报出来，界面画一条进度条即可判断。
+///
+/// 约定：[total] <= 0 表示「这一步的工作量事先不知道」（例如生成快照），
+/// 界面此时画不确定进度；[done] 单调不减，进度条不会往回跳。
+class SyncProgress {
+  const SyncProgress({
+    required this.label,
+    required this.done,
+    required this.total,
+  });
+
+  /// 一句人话，例如「正在上传 3/12 批」。
+  final String label;
+
+  /// 已完成的小步数。
+  final int done;
+
+  /// 小步总数；<= 0 表示未知。
+  final int total;
+
+  /// 已知总量时的进度（0~1）；未知时返回 null（界面画不确定进度）。
+  double? get fraction {
+    if (total <= 0) return null;
+    return (done / total).clamp(0.0, 1.0);
+  }
+
+  /// 百分比文案（未知总量时为空串）。
+  String get percentLabel {
+    final value = fraction;
+    return value == null ? '' : '${(value * 100).round()}%';
+  }
+
+  @override
+  String toString() => 'SyncProgress($label, $done/$total)';
+}
+
 /// 同步的对外状态（界面直接渲染它）。
 class SyncState {
   const SyncState({
@@ -338,6 +409,7 @@ class SyncState {
     this.lastAppliedSeq = 0,
     this.lastPublishedSeq = 0,
     this.remoteSeq = 0,
+    this.progress,
   });
 
   final SyncPhase phase;
@@ -353,6 +425,12 @@ class SyncState {
   final int lastPublishedSeq;
   final int remoteSeq;
 
+  /// 当前这一步的细分进度（仅 [SyncPhase.syncing] 时非空）。
+  final SyncProgress? progress;
+
+  /// 是否应该显示进度条：同步中且有进度对象。
+  bool get showsProgress => phase == SyncPhase.syncing && progress != null;
+
   SyncState copyWith({
     SyncPhase? phase,
     String? message,
@@ -363,6 +441,8 @@ class SyncState {
     int? lastAppliedSeq,
     int? lastPublishedSeq,
     int? remoteSeq,
+    SyncProgress? progress,
+    bool clearProgress = false,
   }) {
     return SyncState(
       phase: phase ?? this.phase,
@@ -373,6 +453,7 @@ class SyncState {
       lastAppliedSeq: lastAppliedSeq ?? this.lastAppliedSeq,
       lastPublishedSeq: lastPublishedSeq ?? this.lastPublishedSeq,
       remoteSeq: remoteSeq ?? this.remoteSeq,
+      progress: clearProgress ? null : (progress ?? this.progress),
     );
   }
 

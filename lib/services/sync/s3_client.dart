@@ -135,7 +135,7 @@ class S3Client {
       return (status: response.statusCode, bytes: builder.takeBytes());
     } catch (error) {
       // 连接层的失败（DNS / 超时 / 拒绝）原样带出来，不做统一化。
-      throw S3Exception('无法连接存储服务', detail: '@@error');
+      throw S3Exception('无法连接存储服务', detail: '$error');
     }
   }
 

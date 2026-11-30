@@ -62,6 +62,28 @@ class SyncService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 测试专用：直接摆放一个状态（真机上没有任何调用点）。
+  @visibleForTesting
+  void debugSetState(SyncState next) => _emit(next);
+
+  /// 报告一步的细分进度（只更新 message + progress，不动 phase）。
+  ///
+  /// 粒度刻意定在「一批 = 一次 HTTP 往返」，而不是每个事件：一批几百条、
+  /// 上传本身要几百毫秒，按事件通知只会让状态栏每秒重建几十次，收益为零。
+  ///
+  /// [total] <= 0 表示这一步的规模事先不知道（例如生成快照），界面画不确定
+  /// 进度条。**不要**为了「看起来有进度」而编一个假总量：那会在真实耗时不
+  /// 均匀时让进度条走走停停，比没有进度更让人以为卡死。
+  void _report(String label, int done, {int total = 0}) {
+    _emit(
+      _state.copyWith(
+        phase: SyncPhase.syncing,
+        message: label,
+        progress: SyncProgress(label: label, done: done, total: total),
+      ),
+    );
+  }
+
   // ---- 生命周期 ----
 
   /// 启动时调用一次（首帧之后，**不进启动关键路径**）。
@@ -180,6 +202,7 @@ class SyncService extends ChangeNotifier {
         phase: SyncPhase.idle,
         message: '等待首次同步…',
         clearError: true,
+        clearProgress: true,
       ),
     );
     unawaited(syncNow());
@@ -208,10 +231,13 @@ class SyncService extends ChangeNotifier {
       return;
     }
     _running = true;
+    // 第一拍就给出一条「在做什么」：用户点完按钮立刻看到进度条动起来，
+    // 而不是先愣几秒（读配置 / 取指针也是一次网络往返）。
     _emit(
       _state.copyWith(
         phase: SyncPhase.syncing,
-        message: '正在同步…',
+        message: '正在连接云端…',
+        progress: const SyncProgress(label: '正在连接云端…', done: 0, total: 0),
         clearError: true,
       ),
     );
@@ -236,6 +262,7 @@ class SyncService extends ChangeNotifier {
           lastSyncAt: DateTime.now(),
           pendingCount: pending,
           clearError: true,
+          clearProgress: true,
           lastAppliedSeq: await SyncRepository.instance.readInt(
             SyncRepository.kPulledSeq,
           ),
@@ -249,7 +276,11 @@ class SyncService extends ChangeNotifier {
       );
     } catch (error) {
       _emit(
-        _state.copyWith(phase: SyncPhase.error, lastError: _describe(error)),
+        _state.copyWith(
+          phase: SyncPhase.error,
+          lastError: _describe(error),
+          clearProgress: true,
+        ),
       );
       debugPrint('同步失败：$error');
     } finally {
@@ -311,6 +342,7 @@ class SyncService extends ChangeNotifier {
             message: '云端已有其他设备的数据。可在「多端同步」里选择用云端数据开始，'
                 '或保留本机数据并同步。',
             remoteSeq: pointer.seq,
+            clearProgress: true,
           ),
         );
         return;
@@ -331,13 +363,23 @@ class SyncService extends ChangeNotifier {
           message: '本机落后较多，建议在「多端同步」里从云端恢复'
               '（恢复前会自动在本地留一份快照）。',
           remoteSeq: pointer.seq,
+          clearProgress: true,
         ),
       );
       return;
     }
 
     // 按 seq 顺序取，遇到空洞立刻停：跳过空洞会让后面的外键全部悬空。
+    final totalBatches = pointer.seq - applied;
+    // 已处理段数由这里自己数，不拿 seq 反推——下面循环体里还有同名局部变量。
+    var handled = 0;
     for (var seq = applied + 1; seq <= pointer.seq; seq++) {
+      // 进度按「段」报：每段是一次 GET + 一个事务，正是用户等待的粒度。
+      _report(
+        '正在下载第 ${handled + 1}/$totalBatches 段…',
+        handled,
+        total: totalBatches,
+      );
       final batch = await _readBatch(client, paths, seq);
       if (batch == null) {
         _emit(
@@ -345,6 +387,7 @@ class SyncService extends ChangeNotifier {
             phase: SyncPhase.needsAttention,
             message: '云端缺少第 $seq 段数据（较旧的同步记录已被清理）。'
                 '可在「多端同步」里从云端恢复。',
+            clearProgress: true,
           ),
         );
         return;
@@ -355,11 +398,12 @@ class SyncService extends ChangeNotifier {
         // 让界面把列表重读一遍，否则用户要切页才能看到别的机器记的分数。
         onRemoteDataApplied?.call();
       }
-      _emit(
-        _state.copyWith(
-          phase: SyncPhase.syncing,
-          message: '正在应用第 $seq 段…',
-        ),
+      handled++;
+      // 应用完一段就推一格：让用户看到「入库也在动」，而不是只有下载在动。
+      _report(
+        '已接收 $handled/$totalBatches 段（新数据 $applied 条）',
+        handled,
+        total: totalBatches,
       );
     }
   }
@@ -426,6 +470,11 @@ class SyncService extends ChangeNotifier {
       // 顺序很重要：先推完全部数据，再拍快照。
       // 快照里的「覆盖到 seq=N」必须真的包含 1..N 的全部内容，否则拿快照
       // 起步的设备会缺一块数据，而它自己毫无察觉。
+      //
+      // 首同步最常见的「卡住观感」就出在这一步：几万行要逐行取 uid 并编码，
+      // 期间没有任何网络请求。所以这里必须报一条「正在整理」的进度，
+      // 否则用户看到的只是一个不动的转圈。
+      _report('正在整理本机数据（首次同步会久一些）…', 0);
       final seed = await repo.buildSeedEvents();
       if (seed.isNotEmpty) {
         await _publishBatches(client, paths, device, seed);
@@ -434,16 +483,22 @@ class SyncService extends ChangeNotifier {
         seedCutoff,
         await repo.readInt(SyncRepository.kPushedSeq),
       );
+      _report('正在生成整库快照…', 0);
       await _publishSnapshot(client, paths, device);
       await _writePointer(client, paths, device);
       return;
     }
 
     // 同理：待发事件的上界必须在**开始上传之前**取好（readPending 一并返回）。
+    _report('正在检查本机改动…', 0);
     final pending = await repo.readPending();
     final cutoff = pending.cutoffId;
     if (pending.events.isNotEmpty) {
       final events = <SyncEvent>[];
+      _report(
+        '正在整理 ${pending.events.length} 条改动…',
+        0,
+      );
       for (final entry in pending.events) {
         final row = await DatabaseHelper.instance.rawRow(
           entry.table,
@@ -509,7 +564,7 @@ class SyncService extends ChangeNotifier {
       }
     } catch (error) {
       // 清理失败绝不能影响同步本身：多留几个文件而已。
-      debugPrint('清理旧日志失败（不影响同步）：\u0024error');
+      debugPrint('清理旧日志失败（不影响同步）：$error');
     }
   }
 
@@ -519,30 +574,25 @@ class SyncService extends ChangeNotifier {
     String device,
     List<SyncEvent> events,
   ) async {
+    // 先切批再上传：切批是纯内存计算（毫秒级），但只有先知道总批数，才能
+    // 上报「第 3/12 批」。不先切就只能报「已传 N 条」而不知道还差多少，
+    // 用户依然分不清「在传」与「卡住」。
+    final chunks = chunkSyncEvents(events);
+    if (chunks.isEmpty) return;
     var seq = await _nextSeq(client, paths);
     final firstSeq = seq;
-    var index = 0;
-    while (index < events.length) {
-      final chunk = <SyncEvent>[];
-      var bytes = 0;
-      while (index < events.length) {
-        final event = events[index];
-        final size = jsonEncode(event.toJson()).length;
-        if (chunk.isNotEmpty &&
-            (chunk.length >= kMaxEventsPerBatch ||
-                bytes + size > kMaxBytesPerBatch)) {
-          break;
-        }
-        chunk.add(event);
-        bytes += size;
-        index++;
-      }
-      if (chunk.isEmpty) break;
+    for (var index = 0; index < chunks.length; index++) {
+      _report(
+        '正在上传第 ${index + 1}/${chunks.length} 批'
+        '（${chunks[index].length} 条）',
+        index,
+        total: chunks.length,
+      );
       final batch = SyncBatch(
         seq: seq,
         sourceDevice: device,
         originTime: DateTime.now().millisecondsSinceEpoch,
-        events: chunk,
+        events: chunks[index],
         appVersion: await _appVersion(),
         dbVersion: 11,
         // 第一批随身带上计分口径：两台机器的初始分 / 小组算法必须一致，
@@ -554,6 +604,11 @@ class SyncService extends ChangeNotifier {
       await _writeBatch(client, paths, batch);
       await SyncRepository.instance.writeInt(SyncRepository.kPushedSeq, seq);
       seq++;
+      _report(
+        '已上传 ${index + 1}/${chunks.length} 批',
+        index + 1,
+        total: chunks.length,
+      );
     }
   }
 

@@ -5,7 +5,10 @@
 - 生成时间：2026-09-26（2026-09-30：P0 性能修复）
 - commit：1.6.4 = 本地待发（计算与 UI 分离，见下）；1.6.3 = 5e60676（已 push、
   已发版）；1.6.2 = 8591727（已 push、已发版）；1.6.1 = 942c675；1.5.1 = 04e18ba
-- last_verified：2026-11-27 1.6.4 筹备中（`fvm flutter test` 253 全过、
+- last_verified：2026-11-30 同步进度条 + 浮窗玻璃（`fvm flutter test` 310 全过、
+  `fvm flutter analyze` 无新增（59 条既有 info/warning）、`build windows --release` 通过；
+  未提交、未发版）
+- 上一轮 2026-11-27 1.6.4 筹备中（`fvm flutter test` 253 全过、
   `fvm flutter analyze` 55 条既有 info / 5 条既有 warning、无 error；
   `build windows --release` 通过）。
   本轮内容：**计算与 UI 分离（消除掉帧）** —— 重活搬进后台 isolate
@@ -45,7 +48,7 @@ Flutter (Windows) 班级量化评分桌面应用：学生/分组/评分项/评�
 - lib/services/ — 窗口/托盘/天气/备份/导入等服务
 - lib/widgets/ — 通用组件 + desktop_schedule/ 浮窗 UI
 - windows/runner/ — 原生 C++（desktop_bar_channel.cpp、desktop_ball_window.cpp、tray_icon.cpp、app_quit.cpp）
-- test/ — 249 个测试（含 backup_service / database_recovery / database_helper 的 DB 用例，用 DatabaseHelper.dbDirOverride 指到临时目录；heavy_compute / backup_schedule 验证 isolate 与延后备份）；.github/workflows/flutter.yml — CI（Flutter 版本已钉死 3.47.9）
+- test/ — 310 个测试（含 backup_service / database_recovery / database_helper 的 DB 用例，用 DatabaseHelper.dbDirOverride 指到临时目录；heavy_compute / backup_schedule 验证 isolate 与延后备份）；.github/workflows/flutter.yml — CI（Flutter 版本已钉死 3.47.9）
 
 ## 核心链路
 
@@ -209,6 +212,7 @@ Flutter (Windows) 班级量化评分桌面应用：学生/分组/评分项/评�
 ## 多端同步（2026-11-29，S3 兼容对象存储）
 
 - **一句话**：本机 SQLite 仍是唯一数据源；同步把「本机变更」推到自己的 S3 桶，再把「别的设备的变更」拉回来。没有服务端、没有端口、不常驻连接。
+- **同步进度（2026-11-30）**：`SyncState.progress`（`SyncProgress{label,done,total}`）由 `SyncService._report()` 在「连接 / 整理 / 第 i/N 批上传 / 第 i/N 段接收 / 快照」各步上报；`total<=0` 表示总量未知（界面画不确定进度）。**出口必须传 `clearProgress: true`**（idle / error / needsAttention），否则 `copyWith` 会把旧进度带到结束态。发布端先 `chunkSyncEvents()` 切好批再上传，只为了能报「第 3/12 批」。UI：`widgets/sync_progress.dart` 的 `SyncProgressBar`（确定进度无动画控制器；不确定才跑低频循环，且只在同步中挂载），状态栏图标在已知进度时换成进度环；展开面板改为液态玻璃（`syncPanelGlassSettings`）。**进度通知很密**，状态栏/面板用「指纹 + setState」收敛，别在每次 notify 里查库。
 - **代码位置**：`lib/services/sync/` —— `s3_signer.dart`（SigV4，纯函数）、`s3_client.dart`（dart:io HttpClient）、`sync_config_store.dart`（配置 + DPAPI）、`sync_paths.dart`（对象键）、`sync_models.dart`（纯数据）、`sync_repository.dart`（只碰库）、`sync_service.dart`（编排）。UI 在 `pages/settings/sync_settings_view.dart`（设置中心 Section.sync）。
 - **变更捕获用 SQLite 触发器**（`database_helper.dart` 的 `_createV11Tables` / `_createSyncTriggersFor`），**不要**改成在三十个写方法里逐个手动记账：
   - 触发器与业务写在同一个事务里，不可能「写了业务没记账」；加新写方法也不用补钩子。

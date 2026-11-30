@@ -9,6 +9,7 @@ import '../../services/sync/sync_repository.dart';
 import '../../services/sync/sync_service.dart';
 import '../../widgets/glass_buttons.dart';
 import '../../widgets/glass_inputs.dart';
+import '../../widgets/sync_progress.dart';
 import 'settings_common.dart';
 
 /// 设置 → 多端同步。
@@ -42,6 +43,7 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
   String? _testResult;
   bool _testOk = false;
   int _conflictCount = 0;
+  SyncPhase? _lastPhase;
 
   @override
   void initState() {
@@ -64,8 +66,13 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
 
   void _onServiceChanged() {
     if (!mounted) return;
+    // 同步期间每上报一次进度都会 notify（首同步几十次）。冲突数只跟
+    // 「有没有应用远端事件」有关，不必每次都去查一遍库；只在阶段切换时补查。
+    final phase = SyncService.instance.state.phase;
+    final phaseChanged = phase != _lastPhase;
+    _lastPhase = phase;
     setState(() {});
-    _refreshConflictCount();
+    if (phaseChanged) _refreshConflictCount();
   }
 
   Future<void> _refreshConflictCount() async {
@@ -314,6 +321,29 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
                 ),
             ],
           ),
+          // 同步进行中：把「第几批 / 共几批」摆出来。
+          // 首次开启同步就在这一页等（几万条要一分多钟），没有进度条时
+          // 用户分不清是在上传还是已经卡死。
+          if (state.showsProgress) ...[
+            const SizedBox(height: 10),
+            Text(
+              state.progress!.label,
+              style: const TextStyle(fontSize: SettingsLayout.hintFontSize),
+            ),
+            const SizedBox(height: 6),
+            SyncProgressBar(progress: state.progress!, height: 5),
+            const SizedBox(height: 4),
+            Text(
+              state.progress!.fraction == null
+                  ? '这一步无法预估剩余量，稍等就好'
+                  : '${state.progress!.percentLabel} · '
+                        '${state.progress!.done}/${state.progress!.total}',
+              style: TextStyle(
+                fontSize: SettingsLayout.hintFontSize,
+                color: Theme.of(context).hintColor,
+              ),
+            ),
+          ],
           if (state.lastError != null) ...[
             const SizedBox(height: 8),
             Text(
@@ -342,7 +372,7 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
           if (state.pendingCount > 0) ...[
             const SizedBox(height: 8),
             Text(
-              '本机还有 @@{state.pendingCount} 条改动待上传',
+              '本机还有 ${state.pendingCount} 条改动待上传',
               style: TextStyle(
                 fontSize: SettingsLayout.hintFontSize,
                 color: Theme.of(context).hintColor,
