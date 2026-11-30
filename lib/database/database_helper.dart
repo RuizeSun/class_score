@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:path/path.dart' as p;
@@ -68,7 +69,7 @@ class DatabaseHelper {
 
     initializeFfi();
     final options = OpenDatabaseOptions(
-      version: 10,
+      version: 11,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
     );
@@ -236,6 +237,7 @@ class DatabaseHelper {
     await _createV8Tables(db);
     await _createV9Tables(db);
     await _createV10Tables(db);
+    await _createV11Tables(db);
   }
 
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
@@ -276,6 +278,9 @@ class DatabaseHelper {
     }
     if (oldVersion < 10) {
       await _createV10Tables(db);
+    }
+    if (oldVersion < 11) {
+      await _createV11Tables(db);
     }
   }
 
@@ -360,6 +365,179 @@ class DatabaseHelper {
     } catch (_) {}
   }
 
+  // ---- V11：多端同步（S3）----
+  //
+  // 只**新增**表与触发器，不动任何既有表——升级对老数据是纯新增操作，
+  // 中途失败只是整体回滚，业务数据毫发无损。这是「不能丢数据」的底线。
+  //
+  // 变更捕获用 SQLite 触发器，而不是逐个改三十个写方法：
+  //   ① 触发器与业务写在同一个事务里，不可能出现「写了业务没记账」；
+  //   ② 不用在 database_helper 里铺三十处调用，改动面小、也不会漏；
+  //   ③ 将来加新写方法无需补钩子（多窗口写入同样被覆盖）。
+  //
+  // 触发器**只记事件（表 / 行号 / 操作），不记行内容**：行内容由发布端在
+  // 发布那一刻按行号现读。这样既躲开「SQLite 编译时可能没带 json1」的
+  // 风险，也天然把同一行的多次连改折叠成一次。
+  Future<void> _createV11Tables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sync_meta (
+        k TEXT PRIMARY KEY,
+        v TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sync_entity_index (
+        table_name TEXT NOT NULL,
+        entity_uid TEXT NOT NULL,
+        local_id INTEGER NOT NULL,
+        origin_device TEXT,
+        origin_row_id INTEGER,
+        PRIMARY KEY (table_name, entity_uid)
+      )
+    ''');
+    await db.execute('''
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_entity_local
+        ON sync_entity_index(table_name, local_id)
+    ''');
+    // 远端行身份：把「某台设备的某个行号」映射到本地行号。
+    // 外键（students.group_id / score_records.target_id …）里带的是对方设备的
+    // 行号，回放时必须先翻译成本地行号，否则会把学生挂到别的组上。
+    await db.execute('''
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_entity_origin
+        ON sync_entity_index(table_name, origin_device, origin_row_id)
+    ''');
+    // pending=1 表示尚未发布；回放远端事件期间总开关被临时关掉，
+    // 所以回放既不会重复记账、也不会把自己刚应用的内容再传回去（防回声）。
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sync_change_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_device TEXT NOT NULL,
+        origin_time INTEGER NOT NULL,
+        table_name TEXT NOT NULL,
+        row_id INTEGER NOT NULL,
+        entity_uid TEXT,
+        op TEXT NOT NULL,
+        pending INTEGER NOT NULL DEFAULT 1
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_sync_log_pending
+        ON sync_change_log(pending, id)
+    ''');
+    // 冲突留痕：远端与本地都改过同一行时把两边都留下来给人看，绝不静默丢。
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sync_conflict (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        table_name TEXT NOT NULL,
+        entity_uid TEXT NOT NULL,
+        local_payload TEXT,
+        remote_payload TEXT,
+        local_time INTEGER,
+        remote_time INTEGER,
+        created_at TEXT NOT NULL,
+        resolution TEXT NOT NULL DEFAULT 'local_kept'
+      )
+    ''');
+    await db.execute(
+      "INSERT OR IGNORE INTO sync_meta (k, v) VALUES ('enabled', '0')",
+    );
+    await db.execute(
+      "INSERT OR IGNORE INTO sync_meta (k, v) "
+      "VALUES ('device', lower(hex(randomblob(4))))",
+    );
+    for (final table in syncTables) {
+      await _createSyncTriggersFor(db, table);
+    }
+  }
+
+  /// 参与同步的业务表（全部以整数 id 为主键）。
+  ///
+  /// **不含** app_settings：它是文本主键的键值表，按「整份设置」比对差异更合适
+  /// （由发布端处理）。**不含** usb_keys 与 pin 相关：解锁凭据不跨机复制。
+  static const List<String> syncTables = [
+    'groups',
+    'students',
+    'score_items',
+    'score_records',
+    'score_record_logs',
+    'score_record_archives',
+    'course_schedule',
+    'schedule_adjustment',
+  ];
+
+  /// 建某张表的三个变更捕获触发器（幂等：先 DROP 再建）。
+  ///
+  /// 总开关关闭时触发器立刻返回——关掉同步后业务写是零额外开销。
+  Future<void> _createSyncTriggersFor(Database db, String table) async {
+    const guard = "(SELECT v FROM sync_meta WHERE k='enabled') = '1'";
+    const device = "(SELECT v FROM sync_meta WHERE k='device')";
+    const now =
+        "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
+
+    for (final suffix in ['_sync_ai', '_sync_au', '_sync_ad']) {
+      await db.execute('DROP TRIGGER IF EXISTS $table$suffix');
+    }
+
+    // 新增：顺手分配稳定身份（行号 → uid），供多端识别同一行。
+    await db.execute('''
+      CREATE TRIGGER ${table}_sync_ai AFTER INSERT ON $table
+      WHEN $guard
+      BEGIN
+        INSERT INTO sync_entity_index (table_name, entity_uid, local_id)
+        SELECT '$table', lower(hex(randomblob(10))), NEW.id
+        WHERE NOT EXISTS (
+          SELECT 1 FROM sync_entity_index
+          WHERE table_name = '$table' AND local_id = NEW.id
+        );
+        INSERT INTO sync_change_log
+          (source_device, origin_time, table_name, row_id, entity_uid, op, pending)
+        VALUES
+          ($device, $now, '$table', NEW.id,
+           (SELECT entity_uid FROM sync_entity_index
+             WHERE table_name = '$table' AND local_id = NEW.id),
+           'insert', 1);
+      END
+    ''');
+
+    // 修改：老行可能是开同步之前就存在的，这里补建身份（幂等）。
+    await db.execute('''
+      CREATE TRIGGER ${table}_sync_au AFTER UPDATE ON $table
+      WHEN $guard
+      BEGIN
+        INSERT INTO sync_entity_index (table_name, entity_uid, local_id)
+        SELECT '$table', lower(hex(randomblob(10))), NEW.id
+        WHERE NOT EXISTS (
+          SELECT 1 FROM sync_entity_index
+          WHERE table_name = '$table' AND local_id = NEW.id
+        );
+        INSERT INTO sync_change_log
+          (source_device, origin_time, table_name, row_id, entity_uid, op, pending)
+        VALUES
+          ($device, $now, '$table', NEW.id,
+           (SELECT entity_uid FROM sync_entity_index
+             WHERE table_name = '$table' AND local_id = NEW.id),
+           'update', 1);
+      END
+    ''');
+
+    // 删除：先取走 uid（远端据此删同一行），再把身份登记一并清掉。
+    await db.execute('''
+      CREATE TRIGGER ${table}_sync_ad AFTER DELETE ON $table
+      WHEN $guard
+      BEGIN
+        INSERT INTO sync_change_log
+          (source_device, origin_time, table_name, row_id, entity_uid, op, pending)
+        VALUES
+          ($device, $now, '$table', OLD.id,
+           (SELECT entity_uid FROM sync_entity_index
+             WHERE table_name = '$table' AND local_id = OLD.id),
+           'delete', 1);
+        DELETE FROM sync_entity_index
+        WHERE table_name = '$table' AND local_id = OLD.id;
+      END
+    ''');
+  }
+
   Future<void> _createV10Tables(Database db) async {
     // 调休：把某个日期临时切换成课表中另一天的课程安排（weekday = 0 表示当天无课）
     await db.execute('''
@@ -428,6 +606,150 @@ class DatabaseHelper {
         description TEXT NOT NULL
       )
     ''');
+  }
+
+  // ---- 同步支撑（V11）----
+
+  /// 本机设备标识（首启随机生成，用于 journal 归属与快照命名）。
+  Future<String> syncDeviceId() async {
+    final db = await database;
+    final rows = await db.query(
+      'sync_meta',
+      where: 'k = ?',
+      whereArgs: ['device'],
+      limit: 1,
+    );
+    if (rows.isNotEmpty) return rows.first['v'] as String;
+    return 'unknown';
+  }
+
+  Future<String?> readSyncMeta(String key) async {
+    final db = await database;
+    final rows = await db.query(
+      'sync_meta',
+      where: 'k = ?',
+      whereArgs: [key],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : rows.first['v'] as String?;
+  }
+
+  Future<void> writeSyncMeta(String key, String value) async {
+    final db = await database;
+    await db.insert('sync_meta', {
+      'k': key,
+      'v': value,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  /// 打开 / 关闭变更捕获。
+  ///
+  /// 回放远端事件前必须置为 false：既避免把远端内容当成「本机新变更」再传回去
+  /// （回声），也避免触发器在回放过程中给行重新分配身份。
+  Future<void> setSyncCaptureEnabled(bool enabled) async {
+    final db = await database;
+    await db.insert('sync_meta', {
+      'k': 'enabled',
+      'v': enabled ? '1' : '0',
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<bool> isSyncCaptureEnabled() async =>
+      (await readSyncMeta('enabled')) == '1';
+
+  /// 给还没有稳定身份的既有行补发 uid（开同步时跑一次，幂等）。
+  ///
+  /// 一次事务内完成：要么全部补上，要么原样不动。**不改任何 id、不动业务表结构**，
+  /// 因此这一步本身不可能破坏数据。
+  Future<int> backfillEntityUids({Iterable<String>? tables}) async {
+    final db = await database;
+    var total = 0;
+    await db.transaction((txn) async {
+      for (final table in tables ?? syncTables) {
+        final rows = await txn.rawQuery('''
+          SELECT t.id AS id FROM $table t
+          WHERE NOT EXISTS (
+            SELECT 1 FROM sync_entity_index i
+            WHERE i.table_name = ? AND i.local_id = t.id
+          )
+        ''', [table]);
+        for (final row in rows) {
+          // 用 insert 的返回值计数，而不是无脑 total++：uid 万一撞了，
+          // ignore 会静默丢掉这条，行就没有身份、也就永远不会被同步出去。
+          // （真踩过：早期 uid 由「微秒时间戳 + hashCode」拼成，循环里几乎全撞，
+          // 30620 行只补上 1801 个身份，数据悄悄少了。）
+          final inserted = await txn.insert('sync_entity_index', {
+            'table_name': table,
+            'entity_uid': _newUid(),
+            'local_id': row['id'],
+          }, conflictAlgorithm: ConflictAlgorithm.ignore);
+          if (inserted > 0) total++;
+        }
+      }
+    });
+    return total;
+  }
+
+  /// uid 序号：进程内单调递增，保证批量补身份时绝不重复。
+  ///
+  /// **不要**退回「时间戳 + hashCode」：批量循环里微秒时间戳会重复、
+  /// hashCode 也不够散，实测 30620 行几乎全撞成同一个 uid，再配上
+  /// ConflictAlgorithm.ignore 就是**静默丢行**（数据看着在，却永远同步不出去）。
+  static int _uidCounter = 0;
+
+  static String _newUid() {
+    final now = DateTime.now().microsecondsSinceEpoch.toRadixString(36);
+    final seq = (_uidCounter++).toRadixString(36).padLeft(6, '0');
+    final rand = Random().nextInt(1 << 32).toRadixString(36);
+    return '$now$seq$rand';
+  }
+
+  /// 行 → uid。
+  Future<String?> entityUidOf(String table, Object rowId) async {
+    final db = await database;
+    final rows = await db.query(
+      'sync_entity_index',
+      columns: ['entity_uid'],
+      where: 'table_name = ? AND local_id = ?',
+      whereArgs: [table, rowId],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : rows.first['entity_uid'] as String?;
+  }
+
+  /// uid → 本地行号。
+  Future<int?> localIdOf(String table, String uid) async {
+    final db = await database;
+    final rows = await db.query(
+      'sync_entity_index',
+      columns: ['local_id'],
+      where: 'table_name = ? AND entity_uid = ?',
+      whereArgs: [table, uid],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : rows.first['local_id'] as int?;
+  }
+
+  /// 登记一行身份（回放远端数据时用；正常写入由触发器负责）。
+  Future<void> bindEntityUid(String table, String uid, Object rowId) async {
+    final db = await database;
+    await db.insert('sync_entity_index', {
+      'table_name': table,
+      'entity_uid': uid,
+      'local_id': rowId,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  /// 读一行（同步发布时按行号取最新内容）。
+  Future<Map<String, Object?>?> rawRow(String table, Object rowId) async {
+    final db = await database;
+    final rows = await db.query(
+      table,
+      where: 'id = ?',
+      whereArgs: [rowId],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : Map<String, Object?>.from(rows.first);
   }
 
   Future<void> closeDatabase() async {
