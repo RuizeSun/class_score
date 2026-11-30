@@ -8,11 +8,13 @@ import '../../models/window_close_action.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/personalization_provider.dart';
 import '../../services/app_shell_service.dart';
+import '../../services/sync/sync_service.dart';
 import '../../services/tray_service.dart';
 import '../../services/window_service.dart';
 import '../score/score_input_page.dart';
 import '../analysis/statistics_page.dart';
 import 'home_status_bar.dart';
+import 'sync_status_button.dart';
 import 'unlock_page.dart';
 import 'usb_key_page.dart';
 import '../settings/settings_hub_page.dart';
@@ -31,6 +33,9 @@ class _HomePageState extends State<HomePage>
   ///
   /// 主页仪表盘的「最近评分」卡片需要跳到查询页，显式命名避免魔法数字。
   static const int _queryTabIndex = 2;
+
+  /// 「设置」Tab 的下标：状态栏的同步面板要跳到「多端同步」分项。
+  static const int _settingsTabIndex = 3;
 
   int _currentIndex = 0;
 
@@ -65,6 +70,12 @@ class _HomePageState extends State<HomePage>
     _auth = context.read<AuthProvider>();
     _auth.addListener(_onAuthStateChanged);
     windowManager.addListener(this);
+
+    // 状态栏同步面板里的「设置」：设置中心是底部导航的一个 Tab，
+    // 不能被 push 成整屏，所以这里把「切 Tab」的回调寄存给按钮。
+    SyncStatusButton.openSettings = () {
+      if (mounted) _switchTab(_settingsTabIndex);
+    };
   }
 
   void _onAuthStateChanged() {
@@ -168,6 +179,10 @@ class _HomePageState extends State<HomePage>
     final auth = context.watch<AuthProvider>();
     final glassQuality = context.watch<PersonalizationProvider>().glassQuality;
     final currentCourse = auth.currentCourseName;
+    // 只在「配好同步」之后才显示状态栏图标：没配时那里不该有个点了没反应的按钮。
+    final syncConfigured = context.select<SyncService, bool>(
+      (service) => service.configured,
+    );
 
     // 如果未解锁且当前在设置tab，自动跳转到主页
     if (!auth.isUnlocked && _currentIndex >= 3) {
@@ -201,6 +216,8 @@ class _HomePageState extends State<HomePage>
             onUnlock: _showUnlockPage,
             onShowUsbKey: _showUsbKeyPage,
             onLock: () => auth.lock(),
+            // 未配置对象存储时状态栏不出现同步图标。
+            showSyncButton: syncConfigured,
           ),
           // Page content with PageView
           Expanded(child: _buildPageContent()),

@@ -3,6 +3,8 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:provider/provider.dart';
 
 import '../../providers/personalization_provider.dart';
+import '../../services/sync/sync_service.dart';
+import 'sync_status_button.dart';
 import 'status_bar_layout.dart';
 
 /// 主页顶部状态栏（胶囊条）。
@@ -23,6 +25,7 @@ class HomeStatusBar extends StatelessWidget {
     required this.onUnlock,
     required this.onShowUsbKey,
     required this.onLock,
+    this.showSyncButton,
   });
 
   /// 是否已解锁：决定胶囊配色与右侧按钮组。
@@ -40,6 +43,12 @@ class HomeStatusBar extends StatelessWidget {
   /// 点击「上锁」：立即重新上锁。
   final VoidCallback onLock;
 
+  /// 是否显示同步按钮。
+  ///
+  /// 默认由 [SyncService.configured] 决定——用户还没配好对象存储时，
+  /// 状态栏不该多出一个不知道干什么的图标。测试里可直接传值。
+  final bool? showSyncButton;
+
   /// 右侧文字按钮的统一外观。
   ///
   /// 状态栏胶囊本身已经是液态玻璃，按钮不再叠一层玻璃背景：只用
@@ -53,6 +62,12 @@ class HomeStatusBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final glassQuality = context.watch<PersonalizationProvider>().glassQuality;
+    // 图标显隐跟着「配置好了没有」走；参数优先（测试可强制指定）。
+    //
+    // 这里刻意**不**通过 Provider 取 SyncService：状态栏是纯展示组件，
+    // 任何宿主（包括布局测试）都不该为了它去准备一个 Provider。
+    // SyncService 本身是单例 ChangeNotifier，直接监听即可。
+    final forcedSyncVisibility = showSyncButton;
     final accent = isUnlocked ? Colors.green.shade700 : Colors.red.shade600;
     final tint = isUnlocked
         ? Colors.green.withValues(alpha: 0.12)
@@ -153,6 +168,24 @@ class HomeStatusBar extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
+                ),
+                // 同步按钮：只有**配置过**才出现（没配置时这里不该有个点了
+                // 没反应的按钮）。图标本身不带文字，点开才展开详情面板。
+                ListenableBuilder(
+                  listenable: SyncService.instance,
+                  builder: (context, _) {
+                    final visible =
+                        forcedSyncVisibility ??
+                        SyncService.instance.configured;
+                    if (!visible) return const SizedBox.shrink();
+                    return Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const SyncStatusButton(),
+                        const SizedBox(width: 4),
+                      ],
+                    );
+                  },
                 ),
                 if (!isUnlocked)
                   TextButton.icon(

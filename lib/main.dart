@@ -13,6 +13,7 @@ import 'services/desktop_ball_service.dart';
 import 'services/desktop_bar_log.dart';
 import 'services/desktop_window_service.dart';
 import 'services/tray_service.dart';
+import 'services/sync/sync_service.dart';
 import 'services/update_service.dart';
 import 'services/window_service.dart';
 import 'widgets/desktop_schedule/desktop_schedule_common.dart';
@@ -338,6 +339,20 @@ class _AppEntryState extends State<AppEntry> with WindowListener {
     desktop.addListener(_syncDesktopBar);
     _syncTrayIcon();
     _syncSchedulesToDesktop();
+
+    // 多端同步：放在淡入动画之后、且**不进启动关键路径**——
+    // init() 里还有 5 秒延迟，失败也只影响同步状态，绝不影响启动。
+    SyncService.onRemoteDataApplied = () {
+      if (!mounted) return;
+      unawaited(context.read<GroupProvider>().loadGroups());
+      unawaited(context.read<StudentProvider>().loadStudents());
+      unawaited(context.read<ScoreItemProvider>().loadItems());
+      unawaited(context.read<ScoreProvider>().loadStatistics());
+    };
+    // 先读一次「有没有配同步」——状态栏图标要不要出现就靠它；
+    // 这是一次 settings 查询，不进启动关键路径。
+    unawaited(SyncService.instance.primeStatus());
+    unawaited(SyncService.instance.init());
 
     // 浮窗创建要跨引擎，可能耗时较久；它不阻塞加载页切到主界面。
     unawaited(_syncDesktopBar());
