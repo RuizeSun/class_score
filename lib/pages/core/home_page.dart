@@ -180,9 +180,12 @@ class _HomePageState extends State<HomePage>
     final glassQuality = context.watch<PersonalizationProvider>().glassQuality;
     final currentCourse = auth.currentCourseName;
     // 只在「配好同步」之后才显示状态栏图标：没配时那里不该有个点了没反应的按钮。
-    final syncConfigured = context.select<SyncService, bool>(
-      (service) => service.configured,
-    );
+    //
+    // 用单例自己的状态，**不**走 context.select<SyncService>：SyncService 没有
+    // 注册进 MultiProvider（它是单例服务，不是页面级状态），用 Provider 取会抛
+    // ProviderNotFoundException 并炸掉整个主页。状态变化由状态栏内部的
+    // ListenableBuilder 驱动，这里只需要读一次当前值。
+    final syncConfigured = SyncService.instance.configured;
 
     // 如果未解锁且当前在设置tab，自动跳转到主页
     if (!auth.isUnlocked && _currentIndex >= 3) {
