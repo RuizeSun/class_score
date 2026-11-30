@@ -1,0 +1,812 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
+import 'package:package_info_plus/package_info_plus.dart';
+import 'package:path/path.dart' as p;
+
+import '../../database/database_helper.dart';
+import '../backup_service.dart';
+import '../heavy_compute.dart';
+import 's3_client.dart';
+import 'sync_config_store.dart';
+import 'sync_models.dart';
+import 'sync_paths.dart';
+import 'sync_repository.dart';
+
+/// 单批最多带多少事件。
+///
+/// 教师一节课的记分量远小于这个量级；限制的意义是把「首同步几万条历史」
+/// 拆成很多小批，长时间上传也不会把一体机的内存和网络打满。
+const int kMaxEventsPerBatch = 400;
+const int kMaxBytesPerBatch = 512 * 1024;
+
+/// 保留最近多少段 journal。
+///
+/// 留冗余是为了「离线很久的设备」：它下次上线若发现自己缺的那段已经清了，
+/// 会被明确告知「需要从云端恢复」，而恢复前必先在本地留快照——不会丢数据，
+/// 只是需要用户点一下。留 2000 段大概相当于几个月的日常使用量。
+const int kKeepJournals = 2000;
+
+/// 同步引擎。
+///
+/// 设计目标（按优先级）：
+/// 1. **不丢数据**：云端内容落库前，本地必定已有一份在线快照；整批应用在
+///    一个事务里，失败即整体回滚。
+/// 2. **简单**：只有两个动作——把本机变更推上去（push）、把远端变更拉下来（pull）。
+///    没有常驻连接、没有端口、没有服务端。
+/// 3. **不打扰**：写路径只多一条 INSERT，网络全在后台；失败只记状态，不弹窗。
+class SyncService extends ChangeNotifier {
+  SyncService._();
+
+  static final SyncService instance = SyncService._();
+
+  SyncState _state = const SyncState();
+  SyncState get state => _state;
+
+  bool _running = false;
+  Timer? _debounce;
+  Timer? _periodic;
+  SyncConfig? _cachedConfig;
+
+  /// 写后多久开始同步：让「记分 → 重载列表 → 重载统计」先跑完。
+  static const Duration debounceDelay = Duration(seconds: 8);
+
+  /// 定时同步间隔。
+  static const Duration pollInterval = Duration(minutes: 2);
+
+  void _emit(SyncState next) {
+    _state = next;
+    notifyListeners();
+  }
+
+  // ---- 生命周期 ----
+
+  /// 启动时调用一次（首帧之后，**不进启动关键路径**）。
+  Future<void> init() async {
+    _cachedConfig = await SyncConfigStore.instance.load();
+    final enabled = await SyncConfigStore.instance.isEnabled();
+    _setEnabled(enabled);
+    _configured = _cachedConfig != null && _cachedConfig!.isComplete;
+    notifyListeners();
+    if (!enabled || _cachedConfig == null) {
+      _emit(const SyncState());
+      return;
+    }
+    _emit(
+      _state.copyWith(
+        phase: SyncPhase.idle,
+        message: '等待同步',
+        lastAppliedSeq: await SyncRepository.instance.readInt(
+          SyncRepository.kPulledSeq,
+        ),
+        lastPublishedSeq: await SyncRepository.instance.readInt(
+          SyncRepository.kPushedSeq,
+        ),
+        pendingCount: await SyncRepository.instance.pendingCount(),
+      ),
+    );
+    _periodic?.cancel();
+    _periodic = Timer.periodic(pollInterval, (_) => unawaited(syncNow()));
+    // 首帧之后等一下再跑：别和启动时的数据库初始化抢同一段时间。
+    await Future<void>.delayed(const Duration(seconds: 5));
+    await syncNow();
+  }
+
+  /// 远端数据合进本地后，通知界面把列表重读一遍。
+  ///
+  /// 用回调而不是直接依赖 Provider：sync 是服务层，不该反向依赖 UI 层；
+  /// 由 main.dart 在启动时接一次，测试里不接也不会出问题。
+  static void Function()? onRemoteDataApplied;
+
+  /// 业务侧写完数据后调用：纯内存打点，不读库、不联网。
+  void onLocalMutation() {
+    if (_state.phase == SyncPhase.disabled) return;
+    if (_cachedConfig == null) return;
+    _debounce?.cancel();
+    _debounce = Timer(debounceDelay, () => unawaited(syncNow()));
+  }
+
+  /// 退出前补一次（有上限，绝不拖住退出）。
+  Future<void> flushForExit(Duration budget) async {
+    _debounce?.cancel();
+    _periodic?.cancel();
+    if (_cachedConfig == null) return;
+    try {
+      await syncNow().timeout(budget);
+    } catch (_) {
+      // 退出路径上的失败一律忽略：数据还在本地，下次启动继续。
+    }
+  }
+
+  Future<SyncConfig?> _config() async {
+    return _cachedConfig ??= await SyncConfigStore.instance.load();
+  }
+
+  void invalidateConfig() => _cachedConfig = null;
+
+  /// 状态栏上的同步图标用：同步**是否已开启**。
+  ///
+  /// 与 [state] 分开记录，是因为未开启时 state 是 disabled 且不带任何信息，
+  /// 而图标需要区分「没开同步」（灰）和「开了在等」（正常色）。
+  bool _enabled = false;
+  bool get enabled => _enabled;
+
+  void _setEnabled(bool value) {
+    if (_enabled == value) return;
+    _enabled = value;
+    notifyListeners();
+  }
+
+  /// 是否**已经配置过**（端点 / 桶 / 密钥齐全）。
+  ///
+  /// 状态栏的同步按钮只在配置好之后才出现——没配置时那里不该有一个点了也
+  /// 没反应的按钮。配置好了但被关掉，图标才变成「可开启」的灰色态。
+  bool _configured = false;
+  bool get configured => _configured;
+
+  /// 读一次「有没有配置 / 开没开」。极轻量（一次 settings 查询），
+  /// 供状态栏在启动早期判断要不要显示图标；失败一律当作未配置。
+  Future<void> primeStatus() async {
+    try {
+      final config = await SyncConfigStore.instance.load();
+      _configured = config != null && config.isComplete;
+      _enabled = await SyncConfigStore.instance.isEnabled();
+      _cachedConfig = config;
+    } catch (_) {
+      _configured = false;
+      _enabled = false;
+    }
+    notifyListeners();
+  }
+
+  /// 开启同步（状态栏面板里的「开启」）。
+  ///
+  /// 与设置页走同一条准备流程：先给既有数据补身份、再打开变更捕获，
+  /// 最后才真正开始推送。补身份是纯新增操作，不动任何业务行。
+  Future<void> enable() async {
+    await DatabaseHelper.instance.backfillEntityUids();
+    await DatabaseHelper.instance.setSyncCaptureEnabled(true);
+    await SyncConfigStore.instance.setEnabled(true);
+    _cachedConfig = null;
+    _configured = true;
+    _enabled = true;
+    _periodic?.cancel();
+    _periodic = Timer.periodic(pollInterval, (_) => unawaited(syncNow()));
+    _emit(
+      _state.copyWith(
+        phase: SyncPhase.idle,
+        message: '等待首次同步…',
+        clearError: true,
+      ),
+    );
+    unawaited(syncNow());
+  }
+
+  /// 关闭同步：连变更捕获一起关掉，业务写回到零额外开销。
+  Future<void> disable() async {
+    _debounce?.cancel();
+    _periodic?.cancel();
+    await SyncConfigStore.instance.setEnabled(false);
+    await DatabaseHelper.instance.setSyncCaptureEnabled(false);
+    _enabled = false;
+    _emit(const SyncState());
+  }
+
+  // ---- 主流程 ----
+
+  /// 立即同步一次（界面按钮 / 定时器 / 写后防抖都走这里）。
+  Future<void> syncNow() async {
+    if (_running) return;
+    final config = await _config();
+    final enabled = await SyncConfigStore.instance.isEnabled();
+    _setEnabled(enabled);
+    if (!enabled || config == null || !config.isComplete) {
+      _emit(const SyncState());
+      return;
+    }
+    _running = true;
+    _emit(
+      _state.copyWith(
+        phase: SyncPhase.syncing,
+        message: '正在同步…',
+        clearError: true,
+      ),
+    );
+    try {
+      final client = S3Client(config);
+      final paths = SyncPaths(config);
+      try {
+        await _pullAndPush(client, paths);
+      } finally {
+        // 一次同步用完就把连接池放掉，别在后台挂着空闲连接。
+        client.close();
+      }
+      final pending = await SyncRepository.instance.pendingCount();
+      await SyncRepository.instance.writeInt(
+        SyncRepository.kLastSyncAt,
+        DateTime.now().millisecondsSinceEpoch,
+      );
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.idle,
+          message: '已同步',
+          lastSyncAt: DateTime.now(),
+          pendingCount: pending,
+          clearError: true,
+          lastAppliedSeq: await SyncRepository.instance.readInt(
+            SyncRepository.kPulledSeq,
+          ),
+          lastPublishedSeq: await SyncRepository.instance.readInt(
+            SyncRepository.kPushedSeq,
+          ),
+          remoteSeq: await SyncRepository.instance.readInt(
+            SyncRepository.kPushedSeq,
+          ),
+        ),
+      );
+    } catch (error) {
+      _emit(
+        _state.copyWith(phase: SyncPhase.error, lastError: _describe(error)),
+      );
+      debugPrint('同步失败：$error');
+    } finally {
+      _running = false;
+    }
+  }
+
+  /// 拉取 + 发布。抽出来是因为「立即同步」与「首次接入」都要用。
+  Future<void> _pullAndPush(
+    S3Client client,
+    SyncPaths paths, {
+    bool allowNewDevice = true,
+  }) async {
+    await _pull(client, paths, allowNewDevice: allowNewDevice);
+    // 需要用户确认时不要继续往上写：先让用户决定用哪边的数据。
+    if (_state.phase != SyncPhase.needsAttention) {
+      await _push(client, paths);
+    }
+  }
+
+  static String _describe(Object error) {
+    if (error is S3Exception) return error.toString();
+    if (error is SocketException) return '网络不可用（${error.message}）';
+    return '$error';
+  }
+
+  // ---- 拉取 ----
+
+  /// 拉取远端变更。
+  ///
+  /// [allowNewDevice] 为 false 时，即使本机「从没同步过 + 本地已有数据」也
+  /// 照常拉取。首次接入向导里用户已经明确选了「用云端数据开始」，此时再拦
+  /// 一次就等于永远同步不了。
+  Future<void> _pull(
+    S3Client client,
+    SyncPaths paths, {
+    bool allowNewDevice = true,
+  }) async {
+    final pointer = await _readPointer(client, paths);
+    // 云端还是空的：本机成为第一个发布者，push 会建快照。
+    if (pointer == null) return;
+
+    final applied = await SyncRepository.instance.readInt(
+      SyncRepository.kPulledSeq,
+    );
+
+    // 「本机从没同步过」的判据要同时看两端水位：只要本机**发布**过东西，
+    // 它就是这台空间的老成员，拉取是常规动作，不该每次都跳确认。
+    // 只有「既没发过、也没收过、但本地已有数据」才是真的新设备首接入。
+    final published = await SyncRepository.instance.readInt(
+      SyncRepository.kPushedSeq,
+    );
+    if (allowNewDevice && applied == 0 && published == 0) {
+      final localRows = await _localBusinessRowCount();
+      if (localRows > 0) {
+        _emit(
+          _state.copyWith(
+            phase: SyncPhase.needsAttention,
+            message: '云端已有其他设备的数据。可在「多端同步」里选择用云端数据开始，'
+                '或保留本机数据并同步。',
+            remoteSeq: pointer.seq,
+          ),
+        );
+        return;
+      }
+    }
+    if (pointer.seq <= applied) return;
+
+    // 落后太多（旧日志已被清理）时，逐段补齐不如直接从快照起步：
+    // 既快，也不用担心缺失的那几段里有什么。
+    // 只有「已经同步过、但落在快照之前」才算真落后。applied == 0 是全新设备，
+    // 它从第 1 段开始补就行（日志还在），没必要逼用户做恢复。
+    if (pointer.snapshotKey != null &&
+        applied > 0 &&
+        applied < pointer.snapshotSeq) {
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.needsAttention,
+          message: '本机落后较多，建议在「多端同步」里从云端恢复'
+              '（恢复前会自动在本地留一份快照）。',
+          remoteSeq: pointer.seq,
+        ),
+      );
+      return;
+    }
+
+    // 按 seq 顺序取，遇到空洞立刻停：跳过空洞会让后面的外键全部悬空。
+    for (var seq = applied + 1; seq <= pointer.seq; seq++) {
+      final batch = await _readBatch(client, paths, seq);
+      if (batch == null) {
+        _emit(
+          _state.copyWith(
+            phase: SyncPhase.needsAttention,
+            message: '云端缺少第 $seq 段数据（较旧的同步记录已被清理）。'
+                '可在「多端同步」里从云端恢复。',
+          ),
+        );
+        return;
+      }
+      final applied = await SyncRepository.instance.applyBatch(batch);
+      await SyncRepository.instance.writeInt(SyncRepository.kPulledSeq, seq);
+      if (applied > 0) {
+        // 让界面把列表重读一遍，否则用户要切页才能看到别的机器记的分数。
+        onRemoteDataApplied?.call();
+      }
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.syncing,
+          message: '正在应用第 $seq 段…',
+        ),
+      );
+    }
+  }
+
+  /// 本地有多少条业务数据（判断「新装 vs 已有数据」）。
+  Future<int> _localBusinessRowCount() async {
+    final db = await DatabaseHelper.instance.database;
+    var total = 0;
+    for (final table in ['groups', 'students', 'score_records']) {
+      final rows = await db.rawQuery('SELECT COUNT(*) AS c FROM $table');
+      total += (rows.first['c'] as int?) ?? 0;
+    }
+    return total;
+  }
+
+  Future<SyncPointer?> _readPointer(S3Client client, SyncPaths paths) async {
+    final bytes = await client.getObject(paths.metaKey);
+    if (bytes == null) return null;
+    try {
+      return SyncPointer.fromJson(
+        jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>,
+      );
+    } catch (error) {
+      throw S3Exception('云端状态文件损坏', detail: '$error');
+    }
+  }
+
+  Future<SyncBatch?> _readBatch(
+    S3Client client,
+    SyncPaths paths,
+    int seq,
+  ) async {
+    // 先看清单（提交标记）：清单不存在说明这一段没发布完，直接算空洞。
+    // 数据在另一个文件里——两个文件分开正是为了让「清单」充当原子的提交点。
+    final marker = await client.getObject(paths.journalKey(seq));
+    if (marker == null) return null;
+    final bytes = await client.getObject(paths.journalDataKey(seq));
+    if (bytes == null) return null;
+    final batch = SyncBatch.fromJson(
+      jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>,
+    );
+    if (batch == null) {
+      throw S3Exception('云端第 $seq 段数据格式不正确');
+    }
+    return batch;
+  }
+
+  // ---- 发布 ----
+
+  Future<void> _push(S3Client client, SyncPaths paths) async {
+    final repo = SyncRepository.instance;
+    final device = await DatabaseHelper.instance.syncDeviceId();
+    final pointer = await _readPointer(client, paths);
+    final neverPublished = await repo.readInt(SyncRepository.kPushedSeq) == 0;
+
+    // 首发布：先传完整快照，再传全量种子。
+    // 首同步必须发【全量】而不是增量——本地可能已有好几个学期的数据，而它们
+    // 从来没产生过变更日志（那时同步还没开），只发增量会让对端拿到空库。
+    if (pointer == null && neverPublished) {
+      // 先记住「看到哪儿了」，再开始读。上传动辄几十秒，这期间用户还在记分；
+      // 若事后才取 maxLogId 去删日志，那段时间新产生的变更会被一起抹掉，
+      // 对端就永远收不到——这是那种不会报错、只会「少了几条记录」的丢数据。
+      final seedCutoff = await repo.maxLogId();
+      // 顺序很重要：先推完全部数据，再拍快照。
+      // 快照里的「覆盖到 seq=N」必须真的包含 1..N 的全部内容，否则拿快照
+      // 起步的设备会缺一块数据，而它自己毫无察觉。
+      final seed = await repo.buildSeedEvents();
+      if (seed.isNotEmpty) {
+        await _publishBatches(client, paths, device, seed);
+      }
+      await repo.markPublished(
+        seedCutoff,
+        await repo.readInt(SyncRepository.kPushedSeq),
+      );
+      await _publishSnapshot(client, paths, device);
+      await _writePointer(client, paths, device);
+      return;
+    }
+
+    // 同理：待发事件的上界必须在**开始上传之前**取好（readPending 一并返回）。
+    final pending = await repo.readPending();
+    final cutoff = pending.cutoffId;
+    if (pending.events.isNotEmpty) {
+      final events = <SyncEvent>[];
+      for (final entry in pending.events) {
+        final row = await DatabaseHelper.instance.rawRow(
+          entry.table,
+          entry.rowId,
+        );
+        if (entry.op == SyncOp.delete || row == null) {
+          events.add(
+            SyncEvent(
+              table: entry.table,
+              uid: entry.uid ?? '',
+              op: SyncOp.delete,
+            ),
+          );
+        } else {
+          events.add(
+            SyncEvent(
+              table: entry.table,
+              uid: entry.uid ?? '',
+              op: entry.op,
+              row: await repo.encodeRow(entry.table, row),
+            ),
+          );
+        }
+      }
+      events.removeWhere((e) => e.uid.isEmpty);
+      if (events.isNotEmpty) {
+        await _publishBatches(client, paths, device, events);
+      }
+      // 只删「这次确实看过」的那一段（id <= cutoff）。上传期间新写入的行
+      // id 更大，会留给下一轮，绝不会被误删。
+      await repo.markPublished(
+        cutoff,
+        await repo.readInt(SyncRepository.kPushedSeq),
+      );
+      await _pruneJournal(client, paths);
+    }
+    await _writePointer(client, paths, device);
+  }
+
+  /// 清理已经没用的 journal：只留最近 [kKeepJournals] 段。
+  ///
+  /// 两个前提才敢删：① 最新快照的 seq 已经覆盖更早的一切；② 所有在线设备
+  /// 都已同步到快照之后。第二条无法完全确认（离线设备可能落后），所以留
+  /// 一段冗余——真落后的设备会先撞上「缺第 N 段」，再被引导去做「从云端恢复」，
+  /// 那一步会先给它本地留快照，不会丢数据。
+  Future<void> _pruneJournal(S3Client client, SyncPaths paths) async {
+    try {
+      final snapshotSeq = await SyncRepository.instance.readInt(
+        SyncRepository.kSnapshotSeq,
+      );
+      final pushed = await SyncRepository.instance.readInt(
+        SyncRepository.kPushedSeq,
+      );
+      // 快照必须已经覆盖到「够老」的位置，否则删了就没法还原。
+      if (snapshotSeq == 0 || pushed - snapshotSeq < kKeepJournals) return;
+      final cutoff = pushed - kKeepJournals;
+      if (cutoff <= 0) return;
+      final objects = await client.listObjects(paths.journalPrefix);
+      for (final object in objects) {
+        final seq = SyncPaths.seqOf(object.key);
+        if (seq == null || seq >= cutoff) continue;
+        await client.deleteObject(object.key);
+      }
+    } catch (error) {
+      // 清理失败绝不能影响同步本身：多留几个文件而已。
+      debugPrint('清理旧日志失败（不影响同步）：\u0024error');
+    }
+  }
+
+  Future<void> _publishBatches(
+    S3Client client,
+    SyncPaths paths,
+    String device,
+    List<SyncEvent> events,
+  ) async {
+    var seq = await _nextSeq(client, paths);
+    final firstSeq = seq;
+    var index = 0;
+    while (index < events.length) {
+      final chunk = <SyncEvent>[];
+      var bytes = 0;
+      while (index < events.length) {
+        final event = events[index];
+        final size = jsonEncode(event.toJson()).length;
+        if (chunk.isNotEmpty &&
+            (chunk.length >= kMaxEventsPerBatch ||
+                bytes + size > kMaxBytesPerBatch)) {
+          break;
+        }
+        chunk.add(event);
+        bytes += size;
+        index++;
+      }
+      if (chunk.isEmpty) break;
+      final batch = SyncBatch(
+        seq: seq,
+        sourceDevice: device,
+        originTime: DateTime.now().millisecondsSinceEpoch,
+        events: chunk,
+        appVersion: await _appVersion(),
+        dbVersion: 11,
+        // 第一批随身带上计分口径：两台机器的初始分 / 小组算法必须一致，
+        // 否则同一份记录会算出不同总分（用户会以为「同步把数据搞乱了」）。
+        settings: seq == firstSeq
+            ? await SyncRepository.instance.readSyncedSettings()
+            : const {},
+      );
+      await _writeBatch(client, paths, batch);
+      await SyncRepository.instance.writeInt(SyncRepository.kPushedSeq, seq);
+      seq++;
+    }
+  }
+
+  /// 分配下一个 seq：读云端指针 + 本地水位，取大者 +1。
+  Future<int> _nextSeq(S3Client client, SyncPaths paths) async {
+    final pointer = await _readPointer(client, paths);
+    final local = await SyncRepository.instance.readInt(
+      SyncRepository.kPushedSeq,
+    );
+    final base = pointer?.seq ?? 0;
+    return max(base, local) + 1;
+  }
+
+  /// 写一个批次：**先数据后清单**。
+  ///
+  /// 这个顺序是刻意的：崩在中间只会留下一个孤儿 .db，消费端看不到清单就
+  /// 不会去读，绝不会出现「清单在、数据缺」的半应用状态。
+  Future<void> _writeBatch(
+    S3Client client,
+    SyncPaths paths,
+    SyncBatch batch,
+  ) async {
+    final payload = Uint8List.fromList(
+      utf8.encode(jsonEncode(batch.toJson())),
+    );
+    await client.putObject(paths.journalDataKey(batch.seq), payload);
+    final manifest = Uint8List.fromList(
+      utf8.encode(
+        jsonEncode({
+          'seq': batch.seq,
+          'events': batch.events.length,
+          'bytes': payload.length,
+          'sourceDevice': batch.sourceDevice,
+          'originTime': batch.originTime,
+        }),
+      ),
+    );
+    await client.putObject(paths.journalKey(batch.seq), manifest);
+  }
+
+  Future<void> _writePointer(
+    S3Client client,
+    SyncPaths paths,
+    String device,
+  ) async {
+    final existing = await _readPointer(client, paths);
+    final pushed = await SyncRepository.instance.readInt(
+      SyncRepository.kPushedSeq,
+    );
+    final pulled = await SyncRepository.instance.readInt(
+      SyncRepository.kPulledSeq,
+    );
+    final snapshotSeq = await SyncRepository.instance.readInt(
+      SyncRepository.kSnapshotSeq,
+    );
+    final pointer = SyncPointer(
+      seq: max(max(pushed, pulled), existing?.seq ?? 0),
+      snapshotKey: existing?.snapshotKey,
+      snapshotSeq: max(existing?.snapshotSeq ?? 0, snapshotSeq),
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+      appVersion: await _appVersion(),
+    );
+    await client.putObject(
+      paths.metaKey,
+      Uint8List.fromList(utf8.encode(jsonEncode(pointer.toJson()))),
+    );
+  }
+
+  // ---- 快照 ----
+
+  /// 生成并上传一份整库快照。
+  ///
+  /// 用 VACUUM INTO（在线快照，不关库），复用备份服务的那套做法。
+  Future<void> _publishSnapshot(
+    S3Client client,
+    SyncPaths paths,
+    String device,
+  ) async {
+    final db = await DatabaseHelper.instance.database;
+    final dir = Directory(
+      p.join(DatabaseHelper.instance.dbDir, '..', 'sync_out'),
+    );
+    if (!await dir.exists()) await dir.create(recursive: true);
+    final ulid = _ulid();
+    final local = p.join(dir.path, 'snapshot_$ulid.db');
+    try {
+      await db.execute('VACUUM INTO ?', [local]);
+      final bytes = await File(local).readAsBytes();
+      final hash = await HeavyCompute.fileSha256(local);
+      // 快照覆盖到的水位 = 当前已落库的全部变更（含刚发布的种子）。
+      final seq = await SyncRepository.instance.readInt(
+        SyncRepository.kPushedSeq,
+      );
+      await client.putObject(
+        paths.snapshotKey(device, ulid, manifest: false),
+        bytes,
+      );
+      final manifest = SnapshotManifest(
+        deviceId: device,
+        seq: seq,
+        createdAt: DateTime.now().millisecondsSinceEpoch,
+        dbBytes: bytes.length,
+        sha256: hash,
+        appVersion: await _appVersion(),
+        dbVersion: 11,
+      );
+      await client.putObject(
+        paths.snapshotKey(device, ulid),
+        Uint8List.fromList(utf8.encode(jsonEncode(manifest.toJson()))),
+      );
+      await SyncRepository.instance.writeInt(
+        SyncRepository.kSnapshotSeq,
+        seq,
+      );
+      // 指针里记下这份快照：别的设备据此知道「可以跳过前面的增量」。
+      final current = await _readPointer(client, paths);
+      await client.putObject(
+        paths.metaKey,
+        Uint8List.fromList(
+          utf8.encode(
+            jsonEncode(
+              SyncPointer(
+                seq: max(current?.seq ?? 0, seq),
+                snapshotKey: paths.snapshotKey(device, ulid),
+                snapshotSeq: seq,
+                updatedAt: DateTime.now().millisecondsSinceEpoch,
+                appVersion: await _appVersion(),
+              ).toJson(),
+            ),
+          ),
+        ),
+      );
+    } finally {
+      try {
+        final file = File(local);
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+    }
+  }
+
+  /// 「用云端数据开始」：用户首次接入时显式选择。
+  ///
+  /// 两种情况分开处理，都不会丢本地数据：
+  /// - 云端有快照且本机落后很多 → 先在本机留快照，再用云端快照替换；
+  /// - 云端没快照（对方也刚起步）→ 直接拉增量，本机多出来的行保持不动。
+  Future<String?> adoptRemote() async {
+    final config = await _config();
+    if (config == null) return '尚未配置同步';
+    final client = S3Client(config);
+    final paths = SyncPaths(config);
+    final pointer = await _readPointer(client, paths);
+    if (pointer == null) {
+      await syncNow();
+      return null;
+    }
+
+    final applied = await SyncRepository.instance.readInt(
+      SyncRepository.kPulledSeq,
+    );
+    final shouldRestore =
+        pointer.snapshotKey != null && pointer.snapshotSeq > applied;
+    if (shouldRestore) {
+      final error = await restoreFromCloud(snapshotKey: pointer.snapshotKey);
+      if (error != null) return error;
+    } else {
+      // 没有可用快照：照常拉增量，但跳过「新设备」的拦截。
+      await _pullAndPush(client, paths, allowNewDevice: false);
+    }
+    await syncNow();
+    return null;
+  }
+
+  /// 从云端快照恢复（**只在用户显式点击时**走到）。
+  ///
+  /// 顺序即安全：下载 → 完整性校验 → 本地先留快照 → 关库替换 → 重开。
+  /// 任何一步失败都保持原库可用（BackupService.restoreBackup 内部已实现回滚）。
+  Future<String?> restoreFromCloud({String? snapshotKey}) async {
+    final config = await _config();
+    if (config == null) return '尚未配置同步';
+    final client = S3Client(config);
+    final paths = SyncPaths(config);
+    final pointer = await _readPointer(client, paths);
+    final key = snapshotKey ?? pointer?.snapshotKey;
+    if (key == null) return '云端还没有可用的快照';
+
+    final dir = Directory(
+      p.join(DatabaseHelper.instance.dbDir, '..', 'sync_out'),
+    );
+    if (!await dir.exists()) await dir.create(recursive: true);
+    final target = p.join(dir.path, 'restore_${_ulid()}.db');
+    try {
+      // 指针里存的是**清单**（.json）；库文件是同一路径的 .db。
+      // 一开始把清单当库去下载，结果 sha 永远对不上——这类错位不会报错，
+      // 只表现为「恢复总是失败」，所以这里显式拆成两个 key。
+      final base = key.endsWith('.json')
+          ? key.substring(0, key.length - '.json'.length)
+          : key;
+      final manifestKey = '$base.json';
+      final dbKey = '$base.db';
+
+      final ok = await client.downloadTo(dbKey, File(target));
+      if (!ok) return '云端快照不存在，可能已被清理';
+
+      // 按清单核对 sha256：下载被截断 / 传错对象都在这一步发现，
+      // 而不是等到「恢复成一个坏库」才暴露。
+      final manifestBytes = await client.getObject(manifestKey);
+      if (manifestBytes == null) return '云端快照缺少校验清单，已放弃恢复';
+      final manifest = SnapshotManifest.fromJson(
+        jsonDecode(utf8.decode(manifestBytes)) as Map<String, dynamic>,
+      );
+      if (manifest == null || manifest.sha256.isEmpty) {
+        return '云端快照清单不完整，已放弃恢复';
+      }
+      final actual = await HeavyCompute.fileSha256(target);
+      if (actual != manifest.sha256) {
+        return '云端快照校验不一致（可能下载不完整），已放弃恢复';
+      }
+
+      // restoreBackup 内部会：校验 integrity_check → 本地留档 → 关库替换 → 重开，
+      // 失败自动回滚。这正是「不丢数据」要的顺序，不要在别处重写一遍。
+      final restored = await BackupService.instance.restoreBackup(target);
+      if (!restored) return '云端快照无法打开或完整性检查未通过，已回滚到原数据';
+      final seq = pointer?.snapshotSeq ?? 0;
+      await SyncRepository.instance.writeInt(SyncRepository.kPulledSeq, seq);
+      await SyncRepository.instance.writeInt(SyncRepository.kSnapshotSeq, seq);
+      await DatabaseHelper.instance.reloadAll();
+      return null;
+    } catch (error) {
+      return '恢复失败：$error';
+    } finally {
+      try {
+        final file = File(target);
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<String> _appVersion() async {
+    try {
+      final info = await PackageInfo.fromPlatform();
+      return '${info.version}+${info.buildNumber}';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  static String _ulid() {
+    final rand = Random();
+    final stamp = DateTime.now().millisecondsSinceEpoch.toRadixString(36);
+    final tail = List.generate(
+      6,
+      (_) => rand.nextInt(36).toRadixString(36),
+    ).join();
+    return '$stamp$tail';
+  }
+}

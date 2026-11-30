@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import '../database/database_helper.dart';
 import 'heavy_compute.dart';
+import 'sync/sync_service.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart' show Database, OpenDatabaseOptions, databaseFactoryFfi;
 
@@ -127,6 +128,10 @@ class BackupService {
       _scheduled = false;
       unawaited(createBackup());
     });
+    // 数据变过 → 让同步引擎在后台接手（只打一个内存标记，不等网络）。
+    // 挂在延后备份这里是因为所有写路径都已经汇到 BackupService 的两个入口上，
+    // 不必再去三十个写方法里各塞一行。
+    SyncService.instance.onLocalMutation();
   }
 
   /// 是否有备份还排着队（退出前判断要不要等它）。
@@ -163,6 +168,7 @@ class BackupService {
       final backupPath = _newBackupPath();
       if (!await _snapshot(backupPath)) return null;
       _throttle.markRun();
+      SyncService.instance.onLocalMutation();
       // Cleanup old backups
       await _cleanupOldBackups();
       return backupPath;

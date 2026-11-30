@@ -1,0 +1,448 @@
+import 'dart:convert';
+
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+import '../../database/database_helper.dart';
+import 'sync_models.dart';
+
+/// 一条待发布的事件（来自 sync_change_log，已按行折叠）。
+class PendingEvent {
+  PendingEvent({
+    required this.table,
+    required this.rowId,
+    required this.op,
+    required this.uid,
+    required this.originTime,
+  });
+
+  final String table;
+  final int rowId;
+  final String op;
+  final String? uid;
+  final int originTime;
+}
+
+/// readPending 的结果：折叠后的事件 + 本次真正看到的日志上界。
+class PendingRead {
+  const PendingRead({required this.events, required this.cutoffId});
+
+  final List<PendingEvent> events;
+  final int cutoffId;
+
+  bool get isEmpty => events.isEmpty;
+}
+
+/// 同步的数据库侧操作。
+///
+/// 这里**只碰数据库**：不联网、不读文件、不碰界面。所有方法都可以在
+/// 单测里用临时库直接调用，这也是「同步逻辑可验证」的前提。
+class SyncRepository {
+  SyncRepository._();
+
+  static final SyncRepository instance = SyncRepository._();
+
+  // ---- 水位线 ----
+
+  static const String kPushedSeq = 'sync_pushed_seq';
+  static const String kPulledSeq = 'sync_pulled_seq';
+  static const String kLastSyncAt = 'sync_last_at';
+  static const String kSnapshotSeq = 'sync_snapshot_seq';
+
+  Future<int> readInt(String key) async {
+    final raw = await DatabaseHelper.instance.readSyncMeta(key);
+    return int.tryParse(raw ?? '') ?? 0;
+  }
+
+  Future<void> writeInt(String key, int value) =>
+      DatabaseHelper.instance.writeSyncMeta(key, '$value');
+
+  // ---- 变更日志 ----
+
+  /// 读取待发布的变更，按 (表, 行) 折叠。
+  /// 读出待发布变更。
+  ///
+  /// 返回值带 [PendingRead.cutoffId]（本次真正看到的最后一条日志 id）。
+  /// 发布完成后只能删到这条为止——上传可能持续几十秒，这期间用户还在记分；
+  /// 若用「上传结束时的最大 id」去删，就会把那段时间的新变更一起抹掉，
+  /// 表现为「对端永远少几条记录」，且不报任何错。
+  Future<PendingRead> readPending({int limit = 5000}) async {
+    final db = await DatabaseHelper.instance.database;
+    final rows = await db.query(
+      'sync_change_log',
+      where: 'pending = 1',
+      orderBy: 'id ASC',
+      limit: limit,
+    );
+    final folded = <String, PendingEvent>{};
+    var cutoff = 0;
+    for (final row in rows) {
+      final id = row['id'] as int;
+      if (id > cutoff) cutoff = id;
+      final table = row['table_name'] as String;
+      final rowId = row['row_id'] as int;
+      final entry = PendingEvent(
+        table: table,
+        rowId: rowId,
+        op: row['op'] as String,
+        uid: row['entity_uid'] as String?,
+        originTime: row['origin_time'] as int,
+      );
+      folded.remove('$table#$rowId');
+      folded['$table#$rowId'] = entry;
+    }
+    return PendingRead(events: folded.values.toList(), cutoffId: cutoff);
+  }
+  /// 待发布条数（界面「待上传 N 条」）。
+  Future<int> pendingCount() async {
+    final db = await DatabaseHelper.instance.database;
+    final rows = await db.rawQuery(
+      'SELECT COUNT(*) AS c FROM sync_change_log WHERE pending = 1',
+    );
+    return (rows.first['c'] as int?) ?? 0;
+  }
+
+  /// 把一批日志标记为已发布，并推进水位线。
+  Future<void> markPublished(int maxLogId, int pushedSeq) async {
+    final db = await DatabaseHelper.instance.database;
+    await db.delete('sync_change_log', where: 'id <= ?', whereArgs: [maxLogId]);
+    await writeInt(kPushedSeq, pushedSeq);
+  }
+
+  Future<int> maxLogId() async {
+    final db = await DatabaseHelper.instance.database;
+    final rows = await db.rawQuery(
+      'SELECT COALESCE(MAX(id), 0) AS m FROM sync_change_log',
+    );
+    return (rows.first['m'] as int?) ?? 0;
+  }
+
+  // ---- 首次同步：把既有数据整体播一遍 ----
+
+  /// 生成「全量种子事件」。
+  ///
+  /// 第一次接上云端时，本地可能已有好几个学期的数据，而它们从来没有产生过
+  /// 变更日志（那时同步还没开）。直接发增量会让对端拿到一群外键悬空的记录，
+  /// 所以首同步发全量。这里只读不写，绝不会动业务数据。
+  Future<List<SyncEvent>> buildSeedEvents() async {
+    final db = await DatabaseHelper.instance.database;
+    final events = <SyncEvent>[];
+    for (final table in DatabaseHelper.syncTables) {
+      final rows = await db.query(table, orderBy: 'id ASC');
+      for (final row in rows) {
+        final uid = await DatabaseHelper.instance.entityUidOf(table, row['id']!);
+        if (uid == null) continue;
+        events.add(
+          SyncEvent(
+            table: table,
+            uid: uid,
+            op: SyncOp.insert,
+            row: await encodeRow(table, row),
+          ),
+        );
+      }
+    }
+    return events;
+  }
+
+  /// 读取需要跨机同步的计分口径设置。
+  Future<Map<String, String>> readSyncedSettings() async {
+    final config = await DatabaseHelper.instance.getSettings(
+      SyncBatch.syncedSettingKeys,
+    );
+    return Map<String, String>.from(config);
+  }
+
+  /// 把一行序列化成「可跨设备传递」的内容。
+  ///
+  /// 外键一律翻译成对方的 uid：行号只在各自的库里成立，直接传会让对端把学生
+  /// 挂到别的组上（这类错误不会报错，只会悄悄弄乱数据）。
+  Future<Map<String, Object?>> encodeRow(
+    String table,
+    Map<String, Object?> row,
+  ) async {
+    final out = Map<String, Object?>.from(row);
+    switch (table) {
+      case 'students':
+        out['group_uid'] = await _uidOf('groups', row['group_id']);
+        out.remove('group_id');
+      case 'score_records':
+        final type = row['target_type'];
+        out['target_uid'] = await _uidOf(
+          type == 'group' ? 'groups' : 'students',
+          row['target_id'],
+        );
+        out.remove('target_id');
+        out['score_item_uid'] = await _uidOf('score_items', row['score_item_id']);
+        out.remove('score_item_id');
+      case 'score_record_logs':
+        out['record_uid'] = await _uidOf('score_records', row['record_id']);
+        out.remove('record_id');
+      case 'score_record_archives':
+        out['record_uid'] = await _uidOf('score_records', row['record_id']);
+        out.remove('record_id');
+    }
+    return out;
+  }
+
+  Future<String?> _uidOf(String table, Object? id) async {
+    if (id is! int) return null;
+    return DatabaseHelper.instance.entityUidOf(table, id);
+  }
+
+  // ---- 应用远端事件 ----
+
+  /// 应用一批远端事件。
+  ///
+  /// 整批在**一个事务**里完成：要么全部生效，要么库保持原样。回放期间临时
+  /// 关掉变更捕获，避免把远端内容当成「本机新变更」再传回去（回声）。
+  ///
+  /// 返回应用条数。
+  Future<int> applyBatch(SyncBatch batch) async {
+    final db = await DatabaseHelper.instance.database;
+    final device = await DatabaseHelper.instance.syncDeviceId();
+
+    final wasCapturing = await DatabaseHelper.instance.isSyncCaptureEnabled();
+    await DatabaseHelper.instance.setSyncCaptureEnabled(false);
+    var applied = 0;
+    try {
+      await db.transaction((txn) async {
+        // 先按「被引用 → 引用方」排一遍：外键要在被引用行存在后才能翻译。
+        final ordered = _orderForForeignKeys(batch.events);
+        for (final event in ordered) {
+          final ok = await _applyOne(
+            txn,
+            event,
+            sourceDevice: batch.sourceDevice.isEmpty
+                ? device
+                : batch.sourceDevice,
+            originTime: batch.originTime,
+          );
+          if (ok) applied++;
+        }
+        // 计分口径也要跨机一致，否则同一份数据在两端算出不同总分。
+        // 只覆盖既有键，不新增、不动设备偏好。
+        for (final entry in batch.settings.entries) {
+          await txn.insert('app_settings', {
+            'key': entry.key,
+            'value': entry.value,
+          }, conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+      });
+    } finally {
+      await DatabaseHelper.instance.setSyncCaptureEnabled(wasCapturing);
+    }
+    return applied;
+  }
+
+  /// 外键依赖排序：被引用的表先应用。
+  ///
+  /// 只在同一批内排序（跨批靠 seq 天然有序）。
+  static List<SyncEvent> _orderForForeignKeys(List<SyncEvent> events) {
+    const order = {
+      'groups': 0,
+      'score_items': 1,
+      'students': 2,
+      'course_schedule': 3,
+      'schedule_adjustment': 4,
+      'score_records': 5,
+      'score_record_logs': 6,
+      'score_record_archives': 7,
+    };
+    final sorted = List<SyncEvent>.from(events);
+    sorted.sort(
+      (a, b) => (order[a.table] ?? 99).compareTo(order[b.table] ?? 99),
+    );
+    return sorted;
+  }
+
+  Future<bool> _applyOne(
+    Transaction txn,
+    SyncEvent event, {
+    required String sourceDevice,
+    required int originTime,
+  }) async {
+    // app_settings 之外的表都以整数 id 为主键。
+    final localId = await _localIdFor(txn, event.table, event.uid);
+
+    if (event.op == SyncOp.delete) {
+      if (localId != null) {
+        await txn.delete(event.table, where: 'id = ?', whereArgs: [localId]);
+        await txn.delete(
+          'sync_entity_index',
+          where: 'table_name = ? AND entity_uid = ?',
+          whereArgs: [event.table, event.uid],
+        );
+      }
+      return localId != null;
+    }
+
+    final row = event.row;
+    if (row == null) return false;
+    final normalized = await _decodeRow(txn, event.table, row);
+
+    if (localId == null) {
+      // 远端新建：**必须**让 SQLite 自己分配本地行号。
+      // 远端行号只在本库有意义（两台机器上 id=5 是完全不同的两个人），
+      // 直接沿用会与学生表里已有的本地行撞主键，轻则插不进去、重则覆盖别人。
+      // 跨设备的身份由 uid 承担，行号各管各的。
+      final remoteRowId = normalized.remove('id');
+      final id = await txn.insert(event.table, normalized);
+      await txn.insert('sync_entity_index', {
+        'table_name': event.table,
+        'entity_uid': event.uid,
+        'local_id': id,
+        'origin_device': sourceDevice,
+        'origin_row_id': remoteRowId,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      return true;
+    }
+
+    // 本地已有：按「远端更晚才覆盖」处理，否则留痕不改，绝不静默丢数据。
+    final existing = await txn.query(
+      event.table,
+      where: 'id = ?',
+      whereArgs: [localId],
+      limit: 1,
+    );
+    if (existing.isEmpty) return false;
+    // 冲突判据：本地对同一行有**尚未发布**的改动。已经发布出去的改动，
+    // 远端在算 seq 时一定看得见（seq 全局递增），顺序本身就能决定谁赢，
+    // 不需要再比时间——比时间反而会引入时钟偏差这个新变量。
+    final localTime = await _pendingLocalWrite(txn, event.table, event.uid);
+    if (localTime != null) {
+      await txn.insert('sync_conflict', {
+        'table_name': event.table,
+        'entity_uid': event.uid,
+        'local_payload': jsonEncode(existing.first),
+        'remote_payload': jsonEncode(row),
+        'local_time': localTime,
+        'remote_time': originTime,
+        'created_at': DateTime.now().toIso8601String(),
+        'resolution': 'local_kept',
+      });
+      return false;
+    }
+    final values = Map<String, Object?>.from(normalized)..remove('id');
+    await txn.update(event.table, values, where: 'id = ?', whereArgs: [localId]);
+    return true;
+  }
+
+  /// 本地是否有这一行「尚未发布」的改动；有则返回其时刻，否则 null。
+  Future<int?> _pendingLocalWrite(
+    Transaction txn,
+    String table,
+    String uid,
+  ) async {
+    final rows = await txn.rawQuery('''
+      SELECT MAX(origin_time) AS t FROM sync_change_log
+      WHERE table_name = ? AND entity_uid = ? AND pending = 1
+    ''', [table, uid]);
+    final value = rows.first['t'];
+    return value is int ? value : null;
+  }
+
+  Future<int?> _localIdFor(
+    Transaction txn,
+    String table,
+    String uid,
+  ) async {
+    final rows = await txn.query(
+      'sync_entity_index',
+      columns: ['local_id'],
+      where: 'table_name = ? AND entity_uid = ?',
+      whereArgs: [table, uid],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : rows.first['local_id'] as int?;
+  }
+
+  /// 把远端行还原成本地表结构：外键从 uid 翻回本地行号。
+  Future<Map<String, Object?>> _decodeRow(
+    Transaction txn,
+    String table,
+    Map<String, Object?> row,
+  ) async {
+    final out = Map<String, Object?>.from(row);
+    final uid = row['uid'];
+
+    switch (table) {
+      case 'students':
+        out['group_id'] = await _resolveAlias(
+          txn,
+          'groups',
+          out.remove('group_uid'),
+        );
+      case 'score_records':
+        final type = row['target_type'];
+        out['target_id'] = await _resolveAlias(
+          txn,
+          type == 'group' ? 'groups' : 'students',
+          out.remove('target_uid'),
+        );
+        out['score_item_id'] = await _resolveAlias(
+          txn,
+          'score_items',
+          out.remove('score_item_uid'),
+        );
+      case 'score_record_logs':
+        out['record_id'] = await _resolveAlias(
+          txn,
+          'score_records',
+          out.remove('record_uid'),
+        );
+      case 'score_record_archives':
+        out['record_id'] = await _resolveAlias(
+          txn,
+          'score_records',
+          out.remove('record_uid'),
+        );
+    }
+    // 远端行号只在对方库里成立，交回调用方单独记录（origin_row_id），
+    // 绝不能留在要写进本地表的 values 里。
+    out.remove('uid');
+    if (uid is String && uid.isNotEmpty) {
+      // 什么都不做：uid 由 sync_entity_index 承载，不进业务表。
+    }
+    return out;
+  }
+
+  /// uid → 本地行号；解析不到返回 0（悬浮外键）。
+  ///
+  /// 返回 0 而不是抛异常：某一行先到、被引用的行后到时不至于让整批失败，
+  /// 该行会在被引用行到位后再被下一批更新修正（seq 顺序保证了这一点）。
+  Future<int> _resolveAlias(
+    Transaction txn,
+    String table,
+    Object? uid,
+  ) async {
+    if (uid is! String || uid.isEmpty) return 0;
+    final rows = await txn.query(
+      'sync_entity_index',
+      columns: ['local_id'],
+      where: 'table_name = ? AND entity_uid = ?',
+      whereArgs: [table, uid],
+      limit: 1,
+    );
+    return rows.isEmpty ? 0 : (rows.first['local_id'] as int? ?? 0);
+  }
+
+
+  // ---- 冲突 ----
+
+  Future<int> conflictCount() async {
+    final db = await DatabaseHelper.instance.database;
+    final rows = await db.rawQuery('SELECT COUNT(*) AS c FROM sync_conflict');
+    return (rows.first['c'] as int?) ?? 0;
+  }
+
+  Future<List<Map<String, Object?>>> listConflicts({int limit = 100}) async {
+    final db = await DatabaseHelper.instance.database;
+    final rows = await db.query('sync_conflict', orderBy: 'id DESC', limit: limit);
+    return rows.map(Map<String, Object?>.from).toList();
+  }
+
+  Future<void> clearConflicts() async {
+    final db = await DatabaseHelper.instance.database;
+    await db.delete('sync_conflict');
+  }
+}

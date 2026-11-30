@@ -1,0 +1,315 @@
+import 'dart:io';
+
+import 'package:class_score/database/database_helper.dart';
+import 'package:class_score/services/sync/sync_models.dart';
+import 'package:class_score/services/sync/sync_repository.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  sqfliteFfiInit();
+
+  late Directory dir;
+
+  setUp(() async {
+    dir = await Directory.systemTemp.createTemp('class_score_sync_');
+    DatabaseHelper.dbDirOverride = dir.path;
+    await DatabaseHelper.instance.reloadAll();
+    await DatabaseHelper.instance.setSyncCaptureEnabled(true);
+  });
+
+  tearDown(() async {
+    await DatabaseHelper.instance.closeDatabase();
+    DatabaseHelper.dbDirOverride = null;
+    try {
+      await dir.delete(recursive: true);
+    } catch (_) {}
+  });
+
+  Future<int> addGroup(String name) =>
+      DatabaseHelper.instance.insertGroup({'name': name});
+
+  // 学号上有 UNIQUE 索引（真实业务也是这么定的），测试里必须各自不同，
+  // 否则两个空学号会互相冲突——这是测试夹具问题，不是同步逻辑问题。
+  var nextNumber = 1;
+
+  Future<int> addStudent(String name, int groupId) =>
+      DatabaseHelper.instance.insertStudent({
+        'name': name,
+        'student_number': '${nextNumber++}',
+        'group_id': groupId,
+        'include_in_group_total': 1,
+      });
+
+  group('变更记账', () {
+    test('关闭同步时不产生任何日志（零额外开销）', () async {
+      await DatabaseHelper.instance.setSyncCaptureEnabled(false);
+      await addGroup('一年一班');
+      expect(await SyncRepository.instance.pendingCount(), 0);
+    });
+
+    test('开启后新增 / 修改 / 删除都被记下来', () async {
+      final groupId = await addGroup('一年一班');
+      await DatabaseHelper.instance.updateGroup(groupId, {'name': '一年级一班'});
+      await DatabaseHelper.instance.deleteGroup(groupId);
+
+      final pending = (await SyncRepository.instance.readPending()).events;
+      expect(pending, hasLength(1), reason: '同一行的连改应折叠成一条');
+      expect(pending.single.op, SyncOp.delete);
+    });
+
+    test('不同行分别记账', () async {
+      final g = await addGroup('一班');
+      await addStudent('张三', g);
+      await addStudent('李四', g);
+      final tables = (await SyncRepository.instance.readPending())
+          .events
+          .map((e) => e.table)
+          .toSet();
+      expect(tables, containsAll(['groups', 'students']));
+    });
+
+    test('每行自动获得稳定身份，且互相不同', () async {
+      final g = await addGroup('一班');
+      final a = await DatabaseHelper.instance.entityUidOf('groups', g);
+      expect(a, isNotNull);
+      final s1 = await addStudent('张三', g);
+      final s2 = await addStudent('李四', g);
+      final u1 = await DatabaseHelper.instance.entityUidOf('students', s1);
+      final u2 = await DatabaseHelper.instance.entityUidOf('students', s2);
+      expect(u1, isNot(equals(u2)));
+    });
+
+    test('开同步前就存在的行，能被补上身份且幂等', () async {
+      await DatabaseHelper.instance.setSyncCaptureEnabled(false);
+      final g = await addGroup('老班级');
+      await addStudent('老王', g);
+      // 模拟「升级前写入」：没有身份
+      final db = await DatabaseHelper.instance.database;
+      await db.delete('sync_entity_index');
+
+      final first = await DatabaseHelper.instance.backfillEntityUids();
+      expect(first, greaterThanOrEqualTo(2));
+      final second = await DatabaseHelper.instance.backfillEntityUids();
+      expect(second, 0, reason: '第二次不该再补，必须幂等');
+    });
+  });
+
+  group('发布上界', () {
+    test('上传期间新产生的变更不会被一起删掉', () async {
+      final g = await addGroup('一班');
+      // 模拟「上传已经开始」：先记一次快照上界
+      final pending = await SyncRepository.instance.readPending();
+      final cutoff = pending.cutoffId;
+      expect(cutoff, greaterThan(0));
+
+      // 上传期间用户又改了数据
+      await DatabaseHelper.instance.updateGroup(g, {'name': '一年级一班'});
+      final afterWrite = await SyncRepository.instance.pendingCount();
+      expect(afterWrite, 2, reason: '旧的 + 新的都还在');
+
+      // 按 cutoff 清账
+      await SyncRepository.instance.markPublished(cutoff, 1);
+
+      final left = (await SyncRepository.instance.readPending()).events;
+      expect(left, hasLength(1), reason: '上传期间新写入的那条必须留下');
+      expect(left.single.op, SyncOp.update);
+    });
+  });
+
+  group('首同步种子', () {
+    test('把既有数据整体播出来，且外键翻成 uid', () async {
+      final g = await addGroup('一班');
+      final s = await addStudent('张三', g);
+      await DatabaseHelper.instance.insertScoreRecord({
+        'target_type': 'student',
+        'target_id': s,
+        'score': 2.0,
+        'reason': '上课发言',
+        'score_item_id': null,
+        'custom_name': null,
+        'create_time': '2026-11-29T10:00:00.000',
+        'period': 1,
+        'is_quick': 0,
+      });
+
+      final seed = await SyncRepository.instance.buildSeedEvents();
+      final tables = seed.map((e) => e.table).toSet();
+      expect(tables, containsAll(['groups', 'students', 'score_records']));
+
+      final student = seed.firstWhere((e) => e.table == 'students');
+      final groupUid = await DatabaseHelper.instance.entityUidOf('groups', g);
+      expect(student.row!['group_uid'], groupUid);
+      expect(student.row!.containsKey('group_id'), isFalse,
+          reason: '行号不能跨设备传，必须换成本地无关的 uid');
+
+      final record = seed.firstWhere((e) => e.table == 'score_records');
+      expect(record.row!['target_uid'],
+          await DatabaseHelper.instance.entityUidOf('students', s));
+      expect(record.row!.containsKey('target_id'), isFalse);
+    });
+  });
+
+  group('应用远端变更', () {
+    test('远端新建落到本地，外键按 uid 还原', () async {
+      // 本地先造一个组，拿到它的 uid
+      final g = await addGroup('一班');
+      final groupUid = (await DatabaseHelper.instance.entityUidOf('groups', g))!;
+
+      final batch = SyncBatch(
+        seq: 1,
+        sourceDevice: 'other',
+        originTime: 1,
+        events: [
+          SyncEvent(
+            table: 'students',
+            uid: 'remote-student-1',
+            op: SyncOp.insert,
+            row: {
+              'id': 5,
+              'name': '转学生',
+              'student_number': '99',
+              'group_uid': groupUid,
+              'include_in_group_total': 1,
+            },
+          ),
+        ],
+      );
+      final applied = await SyncRepository.instance.applyBatch(batch);
+      expect(applied, 1);
+
+      final db = await DatabaseHelper.instance.database;
+      final rows = await db.query('students', where: 'name = ?', whereArgs: ['转学生']);
+      expect(rows, hasLength(1));
+      expect(rows.first['group_id'], g, reason: '外键必须翻译回本地行号');
+    });
+
+    test('远端行号绝不覆盖本地已有的行（防串人）', () async {
+      final g = await addGroup('一班');
+      final localId = await addStudent('本地学生', g);
+      expect(localId, 1);
+
+      final batch = SyncBatch(
+        seq: 2,
+        sourceDevice: 'other',
+        originTime: 2,
+        events: [
+          SyncEvent(
+            table: 'students',
+            uid: 'remote-1',
+            op: SyncOp.insert,
+            // 对方库里 id=1 是另一个人，直接用会覆盖「本地学生」
+            row: {
+              'id': 1,
+              'name': '远端学生',
+              'student_number': '100',
+              'group_uid': null,
+              'include_in_group_total': 1,
+            },
+          ),
+        ],
+      );
+      await SyncRepository.instance.applyBatch(batch);
+
+      final db = await DatabaseHelper.instance.database;
+      final rows = await db.query('students', orderBy: 'id');
+      expect(rows, hasLength(2), reason: '两人必须都在，不能互相覆盖');
+      expect(rows.map((r) => r['name']), containsAll(['本地学生', '远端学生']));
+      expect(rows.first['name'], '本地学生');
+    });
+
+    test('删除按 uid 找到本地行', () async {
+      final g = await addGroup('一班');
+      final localId = await addStudent('待删', g);
+      final uid = (await DatabaseHelper.instance.entityUidOf('students', localId))!;
+
+      await SyncRepository.instance.applyBatch(
+        SyncBatch(
+          seq: 3,
+          sourceDevice: 'other',
+          originTime: 3,
+          events: [SyncEvent(table: 'students', uid: uid, op: SyncOp.delete)],
+        ),
+      );
+
+      final db = await DatabaseHelper.instance.database;
+      expect(await db.query('students', where: 'id = ?', whereArgs: [localId]), isEmpty);
+    });
+
+    test('回放不产生回声（远端来的改动不会再被发出去）', () async {
+      await SyncRepository.instance.applyBatch(
+        SyncBatch(
+          seq: 4,
+          sourceDevice: 'other',
+          originTime: 4,
+          events: [
+            SyncEvent(
+              table: 'groups',
+              uid: 'remote-group',
+              op: SyncOp.insert,
+              row: {'id': 77, 'name': '远端班级'},
+            ),
+          ],
+        ),
+      );
+      expect(await SyncRepository.instance.pendingCount(), 0,
+          reason: '回放期间变更捕获必须是关的，否则会无限回声');
+    });
+
+    test('本地有未发布改动时保留本地并留痕', () async {
+      final g = await addGroup('原名字');
+      final uid = (await DatabaseHelper.instance.entityUidOf('groups', g))!;
+      await DatabaseHelper.instance.updateGroup(g, {'name': '本地改名'});
+
+      await SyncRepository.instance.applyBatch(
+        SyncBatch(
+          seq: 5,
+          sourceDevice: 'other',
+          originTime: 5,
+          events: [
+            SyncEvent(
+              table: 'groups',
+              uid: uid,
+              op: SyncOp.update,
+              row: {'id': 1, 'name': '远端改名'},
+            ),
+          ],
+        ),
+      );
+
+      final db = await DatabaseHelper.instance.database;
+      final row = await db.query('groups', where: 'id = ?', whereArgs: [g]);
+      expect(row.first['name'], '本地改名');
+      expect(await SyncRepository.instance.conflictCount(), 1);
+    });
+
+    test('外键指向本地还没有的行时，先落为 0 而不是整批失败', () async {
+      await SyncRepository.instance.applyBatch(
+        SyncBatch(
+          seq: 6,
+          sourceDevice: 'other',
+          originTime: 6,
+          events: [
+            SyncEvent(
+              table: 'students',
+              uid: 'orphan-student',
+              op: SyncOp.insert,
+              row: {
+                'id': 3,
+                'name': '孤儿',
+                'student_number': '7',
+                'group_uid': 'group-not-yet-arrived',
+                'include_in_group_total': 1,
+              },
+            ),
+          ],
+        ),
+      );
+      final db = await DatabaseHelper.instance.database;
+      final row = await db.query('students', where: 'name = ?', whereArgs: ['孤儿']);
+      expect(row, hasLength(1));
+      expect(row.first['group_id'], 0);
+    });
+  });
+}

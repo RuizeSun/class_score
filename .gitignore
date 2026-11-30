@@ -58,3 +58,5 @@ app.*.map.json
 
 # Flutter tool scratch state
 .flutter_tool_state
+# 本机 S3 同步探针配置（真实 AccessKey / SecretKey，绝不入库）
+sync_probe.json

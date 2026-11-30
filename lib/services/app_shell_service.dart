@@ -5,6 +5,7 @@ import 'package:window_manager/window_manager.dart';
 import 'backup_service.dart';
 import 'desktop_bar_log.dart';
 import 'desktop_window_service.dart';
+import 'sync/sync_service.dart';
 import 'tray_service.dart';
 
 /// 托盘与悬浮球共用的应用级窗口动作。
@@ -57,6 +58,15 @@ class AppShellService {
       }
     } catch (error) {
       await _log('退出前补备份失败：$error');
+    }
+    // 同步同理：延后队列里的变更留给进程结束就丢了。给 3 秒上限，
+    // 拿不到就放弃（数据还在本地 change log 里，下次启动继续发）。
+    try {
+      await SyncService.instance
+          .flushForExit(const Duration(seconds: 3))
+          .timeout(const Duration(seconds: 3));
+    } catch (error) {
+      await _log('退出前补同步失败：$error');
     }
     try {
       await TrayService.quitNow().timeout(_nativeQuitTimeout);
