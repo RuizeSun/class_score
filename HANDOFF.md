@@ -48,7 +48,7 @@ Flutter (Windows) 班级量化评分桌面应用：学生/分组/评分项/评�
 - lib/services/ — 窗口/托盘/天气/备份/导入等服务
 - lib/widgets/ — 通用组件 + desktop_schedule/ 浮窗 UI
 - windows/runner/ — 原生 C++（desktop_bar_channel.cpp、desktop_ball_window.cpp、tray_icon.cpp、app_quit.cpp）
-- test/ — 310 个测试（含 backup_service / database_recovery / database_helper 的 DB 用例，用 DatabaseHelper.dbDirOverride 指到临时目录；heavy_compute / backup_schedule 验证 isolate 与延后备份）；.github/workflows/flutter.yml — CI（Flutter 版本已钉死 3.47.9）
+- test/ — 318 个测试（含 backup_service / database_recovery / database_helper 的 DB 用例，用 DatabaseHelper.dbDirOverride 指到临时目录；heavy_compute / backup_schedule 验证 isolate 与延后备份）；.github/workflows/flutter.yml — CI（Flutter 版本已钉死 3.47.9）
 
 ## 核心链路
 
@@ -232,6 +232,7 @@ Flutter (Windows) 班级量化评分桌面应用：学生/分组/评分项/评�
 - **S3 客户端两个必须记住的坑**：
   - 规范化查询串的**键和值都要百分号编码**后再排序（只排键不编码值 → 永远 `SignatureDoesNotMatch`）。
   - `_send` 必须在 `client.close()` **之前**把响应体读完；先返回 response 再在外面读流会拿到被截断的数据（表现为「sha256 对不上」而不是报错）。
+- **凭据文件（2026-11-30）**：`lib/services/sync/sync_config_file.dart` 的 `SyncConfigFile` 负责导出/导入。格式 `{"format":"class_score.sync-config","version":1,"encrypted":bool,...}`；加密走 **AES-256-GCM + PBKDF2-HMAC-SHA256(12 万次)**（`pointycastle` 新增依赖），salt 16B / nonce 12B 每次新生成，AAD 绑 formatId。**默认加密**，明文导出必须用户显式确认并在文件里标 `encrypted: false`；导入端只按这个标记决定要不要口令，不做猜测。加密/解密都走 `compute()` 后台 isolate（12 万次 PBKDF2 约 350ms，放主 isolate 会卡一下）。GCM 认证标签是刻意的：改一个字节就解不开，比「解出一份少一个字符的密钥、同步一直连不上」好排查。**口令错与文件损坏不区分**（GCM 本来就无法区分，精确原因只会帮到暴力猜测的人）。UI 在设置页配置区底部「导出配置 / 导入配置」，导入后只保存不自动开启同步。注意 Windows 的 `FilePicker.saveFile` 不补扩展名，导出后要手动补 `.json`。
 - **配置与凭据**：存 `app_settings.sync_config`，密钥用 **DPAPI**（`win32` 已导出 `CryptProtectData`/`CryptUnprotectData`）加密，换 Windows 账户解不开。`SyncConfigStore.fileOverride` 是测试注入点，**不要把任何真实密钥写进仓库**；真实桶验证用 `test/manual_sync_probe_test.dart`（无配置则整例跳过）。
 - **同步范围**：8 张业务表（groups / students / score_items / score_records / score_record_logs / score_record_archives / course_schedule / schedule_adjustment）+ 三个计分口径设置（`student_initial_score` / `group_initial_score` / `group_score_mode`）。**不同步** usb_keys、pin、窗口位置、玻璃档位等设备专属项。
 - **归档**：journal 只保留最近 `kKeepJournals = 2000` 段（`_pruneJournal`），且必须 `snapshotSeq != 0` 才动手；落后太多的设备会被引导去「从云端恢复」（恢复前自动留本地快照）。

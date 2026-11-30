@@ -1,14 +1,21 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../../database/database_helper.dart';
 import '../../services/sync/s3_client.dart';
+import '../../services/sync/sync_config_file.dart';
 import '../../services/sync/sync_config_store.dart';
 import '../../services/sync/sync_models.dart';
 import '../../services/sync/sync_paths.dart';
 import '../../services/sync/sync_repository.dart';
 import '../../services/sync/sync_service.dart';
 import '../../widgets/glass_buttons.dart';
+import '../../widgets/glass_controls.dart';
 import '../../widgets/glass_inputs.dart';
+import '../../widgets/loading_state.dart';
 import '../../widgets/sync_progress.dart';
 import 'settings_common.dart';
 
@@ -201,6 +208,273 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
       ).showSnackBar(SnackBar(content: Text('保存失败：$error')));
     } finally {
       if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  // ---- 凭据文件：导出 / 导入 ----
+
+  /// 导出当前存储配置到文件。
+  ///
+  /// 默认加密：这份文件里装的是 Access Key 与 Secret Key，明文落在桌面、
+  /// 网盘或微信里就等于把桶交出去。只有用户显式勾掉「加密保存」才写明文，
+  /// 且文件里会标 `encrypted: false`，导入端据此决定要不要口令。
+  Future<void> _exportConfigFile() async {
+    final config = _draftConfig();
+    if (!config.isComplete) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请先把端点、桶名和两个密钥填全再导出')),
+      );
+      return;
+    }
+    final choice = await _askExportPassword();
+    if (choice == null || !mounted) return;
+    final password = choice.password;
+    if (password != null &&
+        password.length < SyncConfigFile.minPasswordLength) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('口令太短：至少 6 位，否则加密形同虚设')),
+      );
+      return;
+    }
+    // 保存对话框：给一个带日期的默认文件名，用户直接回车即可。
+    String? target;
+    try {
+      target = await FilePicker.platform.saveFile(
+        dialogTitle: '保存同步配置',
+        fileName: SyncConfigFile.suggestedFileName(),
+        type: FileType.custom,
+        allowedExtensions: const ['json'],
+        lockParentWindow: true,
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('打开保存对话框失败：$error')));
+      return;
+    }
+    if (target == null || target.isEmpty) return;
+    // Windows 的保存对话框不会自动补扩展名（allowedExtensions 只是过滤器），
+    // 用户直接点「保存」时拿到的可能是无后缀路径，导入端按 .json 筛就看不见了。
+    if (!target.toLowerCase().endsWith('.json')) target = '$target.json';
+    if (!mounted) return;
+    try {
+      final path = await runBusy(
+        context,
+        () => SyncConfigFile.exportToFile(
+          config,
+          path: target!,
+          password: password,
+        ),
+        // 加密导出要在后台跑 12 万次 PBKDF2，约一秒；期间必须有遮罩，
+        // 否则看起来像「点了没反应」。
+        message: password == null ? '正在导出配置…' : '正在加密并导出配置…',
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            password == null
+                ? '已导出到 $path（未加密，注意保管）'
+                : '已加密导出到 $path',
+          ),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('导出失败：$error')));
+    }
+  }
+
+  /// 从文件导入配置，直接填入表单并保存到本机（不自动开启同步）。
+  ///
+  /// 不自动开启是刻意的：用户可能只是想先看看那台机器用的哪个桶。
+  /// 导入成功后提示去哪开启，比替他做一个联网动作更稳妥。
+  Future<void> _importConfigFile() async {
+    String? source;
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        dialogTitle: '选择同步配置文件',
+        type: FileType.custom,
+        allowedExtensions: const ['json'],
+      );
+      source = result?.files.single.path;
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('打开选择对话框失败：$error')));
+      return;
+    }
+    if (source == null || source.isEmpty) return;
+    if (!mounted) return;
+
+    // 先只读文件头判断要不要口令，避免让用户对明文文件也输一遍口令。
+    bool encrypted;
+    String content;
+    try {
+      content = await File(source).readAsString();
+      encrypted = _needsPassword(content);
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('读取文件失败：$error')));
+      return;
+    }
+    if (!mounted) return;
+
+    String? password;
+    if (encrypted) {
+      password = await _askImportPassword();
+      if (password == null) return;
+      if (!mounted) return;
+    }
+
+    try {
+      final config = await runBusy(
+        context,
+        () => SyncConfigFile.decode(content, password: password),
+        message: encrypted ? '正在解密并校验配置…' : '正在读取配置…',
+      );
+      if (!mounted) return;
+      await SyncConfigStore.instance.save(config);
+      // 配置换了，引擎里的缓存必须作废，否则还会拿旧端点去同步。
+      SyncService.instance.invalidateConfig();
+      await _load();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('配置已导入。需要的话在上面打开「开启多端同步」。'),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      final message = error is SyncConfigFileException ? error.message : '$error';
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('导入失败：$message')));
+    }
+  }
+
+  /// 文件头里是否有 `"encrypted": true`。
+  ///
+  /// 用轻量判断而不是完整解析：这一步只是为了决定「要不要弹口令框」，
+  /// 真正的合法性校验交给 [SyncConfigFile.decode]。
+  bool _needsPassword(String content) {
+    try {
+      final data = jsonDecode(content);
+      return data is Map && data['encrypted'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 导出前问一次：是否加密、口令是什么。返回 null 表示取消。
+  Future<({String? password})?> _askExportPassword() async {
+    final controller = TextEditingController();
+    var encrypt = true;
+    var obscure = true;
+    try {
+      final result = await showDialog<({String? password})>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (dialogContext, setLocal) => AlertDialog(
+            title: const Text('导出同步配置'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '文件里包含访问密钥。加密后需要口令才能导入，'
+                  '换机时请把口令一起带好——口令丢了文件就打不开了。',
+                  style: TextStyle(fontSize: SettingsLayout.hintFontSize),
+                ),
+                const SizedBox(height: 12),
+                GlassSwitchTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: encrypt,
+                  onChanged: (value) => setLocal(() => encrypt = value),
+                  title: const Text('加密保存'),
+                  dense: true,
+                ),
+                if (encrypt) ...[
+                  const SizedBox(height: 8),
+                  GlassInput(
+                    controller: controller,
+                    label: '口令（至少 6 位）',
+                    obscureText: obscure,
+                    suffixIcon: Icon(
+                      obscure ? Icons.visibility_off : Icons.visibility,
+                      size: 18,
+                    ),
+                    onSuffixTap: () => setLocal(() => obscure = !obscure),
+                  ),
+                ],
+              ],
+            ),
+            actions: [
+              GlassActionButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('取消'),
+              ),
+              GlassActionButton(
+                onPressed: () => Navigator.of(dialogContext).pop(
+                  (password: encrypt ? controller.text : null),
+                ),
+                variant: GlassActionVariant.prominent,
+                child: const Text('导出'),
+              ),
+            ],
+          ),
+        ),
+      );
+      return result;
+    } finally {
+      controller.dispose();
+    }
+  }
+
+  /// 导入加密文件时问口令。返回 null 表示取消。
+  Future<String?> _askImportPassword() async {
+    final controller = TextEditingController();
+    var obscure = true;
+    try {
+      return await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (dialogContext, setLocal) => AlertDialog(
+            title: const Text('这个配置已加密'),
+            content: GlassInput(
+              controller: controller,
+              label: '口令',
+              obscureText: obscure,
+              autofocus: true,
+              suffixIcon: Icon(
+                obscure ? Icons.visibility_off : Icons.visibility,
+                size: 18,
+              ),
+              onSuffixTap: () => setLocal(() => obscure = !obscure),
+            ),
+            actions: [
+              GlassActionButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('取消'),
+              ),
+              GlassActionButton(
+                onPressed: () =>
+                    Navigator.of(dialogContext).pop(controller.text),
+                variant: GlassActionVariant.prominent,
+                child: const Text('导入'),
+              ),
+            ],
+          ),
+        ),
+      );
+    } finally {
+      controller.dispose();
     }
   }
 
@@ -468,6 +742,34 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
                 label: Text(_configured ? '保存' : '保存并开启'),
               ),
             ],
+          ),
+          const SizedBox(height: 12),
+          // 凭据文件：换机 / 重装 / 给同事配同一台存储时不用手抄四个字段。
+          // 两个按钮并排放在配置区底部——它们是「配置的搬运」，不是日常操作。
+          Row(
+            children: [
+              GlassActionButton.icon(
+                onPressed: _busy ? null : _exportConfigFile,
+                icon: const Icon(Icons.ios_share, size: 16),
+                label: const Text('导出配置'),
+                tooltip: '把当前存储配置保存为文件（可加密）',
+              ),
+              const SizedBox(width: 12),
+              GlassActionButton.icon(
+                onPressed: _busy ? null : _importConfigFile,
+                icon: const Icon(Icons.file_download_outlined, size: 16),
+                label: const Text('导入配置'),
+                tooltip: '从配置文件一键填好并保存',
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '配置文件里包含访问密钥：加密导出需要口令，口令丢了文件就打不开。',
+            style: TextStyle(
+              fontSize: SettingsLayout.hintFontSize,
+              color: Theme.of(context).hintColor,
+            ),
           ),
           if (_testResult != null) ...[
             const SizedBox(height: 12),

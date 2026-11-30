@@ -29,6 +29,7 @@ dependencies:
     image: ^4.3.0
     camera_windows: ^0.3.0+1
     liquid_glass_widgets: ^1.19.0
+    pointycastle: 4.0.0
 
 dev_dependencies:
     flutter_test:
