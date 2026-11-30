@@ -205,6 +205,37 @@ Flutter (Windows) 班级量化评分桌面应用：学生/分组/评分项/评�
   中途任一行不合法就整体回滚。勿改回「先逐表 delete 再逐行 insert」。
 - `app_settings.value` 读出来一律 `toString()` 降级：历史库可能是 NULL，`as String` 会在启动路径上炸。
 
+
+## 多端同步（2026-11-29，S3 兼容对象存储）
+
+- **一句话**：本机 SQLite 仍是唯一数据源；同步把「本机变更」推到自己的 S3 桶，再把「别的设备的变更」拉回来。没有服务端、没有端口、不常驻连接。
+- **代码位置**：`lib/services/sync/` —— `s3_signer.dart`（SigV4，纯函数）、`s3_client.dart`（dart:io HttpClient）、`sync_config_store.dart`（配置 + DPAPI）、`sync_paths.dart`（对象键）、`sync_models.dart`（纯数据）、`sync_repository.dart`（只碰库）、`sync_service.dart`（编排）。UI 在 `pages/settings/sync_settings_view.dart`（设置中心 Section.sync）。
+- **变更捕获用 SQLite 触发器**（`database_helper.dart` 的 `_createV11Tables` / `_createSyncTriggersFor`），**不要**改成在三十个写方法里逐个手动记账：
+  - 触发器与业务写在同一个事务里，不可能「写了业务没记账」；加新写方法也不用补钩子。
+  - 触发器只在 `sync_meta.enabled = '1'` 时动手，关掉同步后业务写零额外开销。
+  - 触发器**只记事件（表 / 行号 / 操作），不记行内容** —— 不依赖 SQLite 的 json1，行内容由发布端按行号现读。
+- **身份不靠行号**：`sync_entity_index` 存「行号 → 随机 uid」，回放时按 uid 找本地行，**新建一律让 SQLite 自己分配本地 id**。曾经想让行号跨设备唯一（设备前缀 + 大偏移），那要么重编号老数据、要么改变本机 id 编号方式，都是拿用户数据冒险，已放弃。行号相撞没关系，uid 才是身份。
+- **外键必须翻译**：发布时 `students.group_id` / `score_records.target_id` / `score_record_*.*` 一律换成对方的 `*_uid`，回放时再翻回本地行号；翻不到先落 0（悬浮），等被引用行到了再被后续批修正。直接传行号会把学生挂到别人组上且不报错。
+- **传输模型**：`journal/<12 位补零 seq>.db`（数据）+ 同名 `.json`（清单，作为提交点）。写入顺序固定 `.db → .json`，崩在中间只留孤儿文件，消费端看不见；拉取端**必须 seq 连续**，遇空洞停下并提示从云端恢复。
+- **水位与自增**：`seq` 由「云端指针 seq」与「本机 pushed」取大 +1；`sync_pushed_seq` / `sync_pulled_seq` / `sync_snapshot_seq` 存 `sync_meta`。
+- **发布上界必须先取**：`readPending()` 返回 `cutoffId`，发布完只删 `id <= cutoff`。上传动辄几十秒，这期间用户还在记分；用「结束后再取最大 id」去删会把那段时间的变更一起抹掉（不报错、只少数据）。
+- **首同步发全量**：`buildSeedEvents()` 把既有数据整体播一遍（老数据从没产生过变更日志，只发增量对端会拿到空库）。顺序是「先推数据 → 再拍快照 → 再写指针」，快照的 `seq` 必须真的覆盖 1..N。
+- **不丢数据的四条硬约束**：
+  1. 云端内容落库前，本地必然已有 `VACUUM INTO` 快照（恢复走 `BackupService.restoreBackup`，它内含校验 → 留档 → 替换 → 回滚）。
+  2. 下载快照后按清单核对 **sha256**，不符直接拒绝。
+  3. 整批应用在**一个事务**里，`kPulledSeq` 同事务推进；回放期间临时关掉变更捕获（防回声）。
+  4. 冲突（本地对同一行有**未发布**改动）保留本地 + 写 `sync_conflict` 留痕，绝不静默覆盖。
+- **S3 客户端两个必须记住的坑**：
+  - 规范化查询串的**键和值都要百分号编码**后再排序（只排键不编码值 → 永远 `SignatureDoesNotMatch`）。
+  - `_send` 必须在 `client.close()` **之前**把响应体读完；先返回 response 再在外面读流会拿到被截断的数据（表现为「sha256 对不上」而不是报错）。
+- **配置与凭据**：存 `app_settings.sync_config`，密钥用 **DPAPI**（`win32` 已导出 `CryptProtectData`/`CryptUnprotectData`）加密，换 Windows 账户解不开。`SyncConfigStore.fileOverride` 是测试注入点，**不要把任何真实密钥写进仓库**；真实桶验证用 `test/manual_sync_probe_test.dart`（无配置则整例跳过）。
+- **同步范围**：8 张业务表（groups / students / score_items / score_records / score_record_logs / score_record_archives / course_schedule / schedule_adjustment）+ 三个计分口径设置（`student_initial_score` / `group_initial_score` / `group_score_mode`）。**不同步** usb_keys、pin、窗口位置、玻璃档位等设备专属项。
+- **归档**：journal 只保留最近 `kKeepJournals = 2000` 段（`_pruneJournal`），且必须 `snapshotSeq != 0` 才动手；落后太多的设备会被引导去「从云端恢复」（恢复前自动留本地快照）。
+- **测试**：`test/sync_core_test.dart`（签名 / 键 / 解析 / 序列化）、`test/sync_ledger_test.dart`（记账 / 种子 / 应用 / 冲突 / 上界）、`test/sync_e2e_test.dart`（两设备身份与映射 / 设置下发）、`test/sync_scale_test.dart`（**规模回归**：5030 行必须全部拿到互不相同的 uid、种子事件数逐行对上）。四组都可离线跑。
+- **uid 生成绝不能退回「时间戳 + 随机数」**：批量补身份时微秒时间戳会重复、hashCode 不够散，实测 30620 行几乎全撞成一个 uid，再配上 `ConflictAlgorithm.ignore` 就是**静默丢行**——界面、单测、日志全无报错，只是那 2.8 万行永远同步不出去。现在用「时间戳 + 进程内自增序号 + 随机数」，并且 `backfillEntityUids` 按 insert 返回值计数而不是无脑 `total++`。**任何批量写都必须用返回值计数**，这是同一个坑的通用形态。
+- **`S3Client` 必须复用同一个 HttpClient**：每个请求 new 一个等于每请求重做 TLS 握手 + 快速建连堆 TIME_WAIT，实测一次增量同步从 36 秒降到 6.9 秒。用完由 `syncNow` 在 finally 里 `client.close()` 释放。
+- **实测规模基线**（真实桶，家用宽带）：60 组 / 1800 学生 / 120000 记录；补身份 3 万行 ≈ 7s；首次上推 1.5 万事件 ≈ 40~90s（12MB 快照）；对端从快照起步 ≈ 2s、从 journal 增量 ≈ 45s。日常写入开销 **0.2~0.4ms/条**（触发器 + 一条 INSERT）。PUT 在共享桶上抖动大（56~750ms），GET/HEAD 稳定 30ms。
+
 ## 任务导航
 
 - 加页面（底部 Tab）：lib/pages/ 新建 → home_page.dart:43 \_pages 与 destinations 各加一项；Tab 间跳转仿 home_page.dart:46 onOpenQueryTab。
