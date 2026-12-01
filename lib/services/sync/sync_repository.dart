@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../../database/database_helper.dart';
@@ -48,6 +49,12 @@ class SyncRepository {
   static const String kLastSyncAt = 'sync_last_at';
   static const String kSnapshotSeq = 'sync_snapshot_seq';
 
+  /// 本机已经「认下」的云端世代（见 [SyncPointer.epoch]）。
+  ///
+  /// 与云端不一致时同步必须停下来问用户，这是「别人的库被换掉」唯一可靠
+  /// 的信号：seq 只增不减，换内容也可能恰好接着编号，靠水位判不出来。
+  static const String kBoundEpoch = 'sync_bound_epoch';
+
   Future<int> readInt(String key) async {
     final raw = await DatabaseHelper.instance.readSyncMeta(key);
     return int.tryParse(raw ?? '') ?? 0;
@@ -55,6 +62,12 @@ class SyncRepository {
 
   Future<void> writeInt(String key, int value) =>
       DatabaseHelper.instance.writeSyncMeta(key, '$value');
+
+  Future<String> readString(String key) async =>
+      await DatabaseHelper.instance.readSyncMeta(key) ?? '';
+
+  Future<void> writeString(String key, String value) =>
+      DatabaseHelper.instance.writeSyncMeta(key, value);
 
   // ---- 变更日志 ----
 
@@ -191,32 +204,68 @@ class SyncRepository {
 
   // ---- 应用远端事件 ----
 
-  /// 应用一批远端事件。
+  /// 上一批里「未能应用」的条数（唯一索引撞车、脏数据等），供界面提示。
   ///
-  /// 整批在**一个事务**里完成：要么全部生效，要么库保持原样。回放期间临时
-  /// 关掉变更捕获，避免把远端内容当成「本机新变更」再传回去（回声）。
-  ///
-  /// 返回应用条数。
+  /// 这些事件**不会被丢弃**：它们留在云端的 journal 里，本机水位照常推进，
+  /// 下一次别的设备把同一条内容补回来时还能落库。
+  int lastSkippedEvents = 0;
+
   Future<int> applyBatch(SyncBatch batch) async {
     final db = await DatabaseHelper.instance.database;
     final device = await DatabaseHelper.instance.syncDeviceId();
+    final sourceDevice = batch.sourceDevice.isEmpty
+        ? device
+        : batch.sourceDevice;
 
     final wasCapturing = await DatabaseHelper.instance.isSyncCaptureEnabled();
     await DatabaseHelper.instance.setSyncCaptureEnabled(false);
     var applied = 0;
+    var skipped = 0;
     try {
       await db.transaction((txn) async {
         // 先按「被引用 → 引用方」排一遍：外键要在被引用行存在后才能翻译。
         final ordered = _orderForForeignKeys(batch.events);
-        for (final event in ordered) {
-          final ok = await _applyOne(
-            txn,
-            event,
-            sourceDevice: batch.sourceDevice.isEmpty
-                ? device
-                : batch.sourceDevice,
-            originTime: batch.originTime,
-          );
+        for (var index = 0; index < ordered.length; index++) {
+          final event = ordered[index];
+          // 每条事件一个 SAVEPOINT。
+          //
+          // 这一层是止血，不是洁癖：students.student_number 上有唯一索引，
+          // 而两台设备的自动学号都从 1 开始（MAX+1），所以「两台机器各自离线
+          // 加了一名学号 1 的学生」这种日常操作必然撞车。撞了的后果曾经是
+          // 灾难性的：整批事务回滚 → 一条都没应用 → kPulledSeq 不推进 →
+          // 下次再拉同一段再撞 → 永久卡在 error 且不会自愈，
+          // 界面只显示「同步失败」，用户完全无从理解。
+          //
+          // 现在一条坏事件只回滚自己，其余照常落库，水位照常推进，
+          // 界面能说清「N 条未能应用」，也不会再把自己锁死。
+          final savepoint = 'sync_evt_$index';
+          await txn.execute('SAVEPOINT $savepoint');
+          var ok = false;
+          try {
+            ok = await _applyOne(
+              txn,
+              event,
+              sourceDevice: sourceDevice,
+              originTime: batch.originTime,
+            );
+          } catch (error) {
+            await txn.execute('ROLLBACK TO $savepoint');
+            if (_isUniqueViolation(error)) {
+              ok = await _repairUniqueCollision(
+                txn,
+                event,
+                sourceDevice: sourceDevice,
+                originTime: batch.originTime,
+              );
+            } else {
+              skipped++;
+              debugPrint(
+                '同步：应用远端 ${event.table}/${event.uid} 失败'
+                '（已跳过，不影响其余条）：$error',
+              );
+            }
+          }
+          await txn.execute('RELEASE $savepoint');
           if (ok) applied++;
         }
         // 计分口径也要跨机一致，否则同一份数据在两端算出不同总分。
@@ -231,7 +280,92 @@ class SyncRepository {
     } finally {
       await DatabaseHelper.instance.setSyncCaptureEnabled(wasCapturing);
     }
+    lastSkippedEvents = skipped;
     return applied;
+  }
+
+  /// 是否是唯一索引冲突。
+  ///
+  /// 按错误码认而不按异常类型认：sqflite 的上层异常类型随后端变化
+  /// （ffi 会再包一层 SqfliteFfiException），错误码才稳定。
+  /// 2067 = SQLITE_CONSTRAINT_UNIQUE，1555 = SQLITE_CONSTRAINT_PRIMARYKEY。
+  static bool _isUniqueViolation(Object error) {
+    final text = error.toString();
+    return text.contains('UNIQUE constraint failed') ||
+        text.contains('2067') ||
+        text.contains('1555');
+  }
+
+  /// 唯一索引撞车后的补救：能补的补，补不了的留痕并跳过。
+  ///
+  /// 目前只对 students.student_number 做自动补救——它是「自动编号的学号」，
+  /// 撞了换下一个可用号即可，语义不变（学生的身份是 uid，不是学号）。
+  /// 其他唯一列（如 schedule_adjustment.date）撞了意味着两边对同一天有不同
+  /// 安排，改期等于篡改语义，只能留痕让用户自己看。
+  Future<bool> _repairUniqueCollision(
+    Transaction txn,
+    SyncEvent event, {
+    required String sourceDevice,
+    required int originTime,
+  }) async {
+    if (event.op != SyncOp.delete &&
+        event.table == 'students' &&
+        event.row != null) {
+      final retryRow = Map<String, Object?>.from(event.row!);
+      retryRow['student_number'] = await _nextFreeStudentNumber(txn);
+      // 补救本身也可能失败（外键悬空等），用第二层 savepoint 兜住，
+      // 保证「补救失败」不会把外层事务搞脏。
+      await txn.execute('SAVEPOINT sync_repair');
+      try {
+        final ok = await _applyOne(
+          txn,
+          SyncEvent(
+            table: event.table,
+            uid: event.uid,
+            op: event.op,
+            row: retryRow,
+          ),
+          sourceDevice: sourceDevice,
+          originTime: originTime,
+        );
+        await txn.execute('RELEASE sync_repair');
+        return ok;
+      } catch (error) {
+        await txn.execute('ROLLBACK TO sync_repair');
+        await txn.execute('RELEASE sync_repair');
+        debugPrint('同步：学号改号重试仍失败，改为留痕跳过：$error');
+      }
+    }
+    await _recordSkippedConflict(txn, event, originTime: originTime);
+    return false;
+  }
+
+  /// 事务内取下一个可用学号（沿用 getNextStudentNumber 的 CAST 口径）。
+  Future<String> _nextFreeStudentNumber(Transaction txn) async {
+    final rows = await txn.rawQuery(
+      'SELECT MAX(CAST(student_number AS INTEGER)) AS m FROM students',
+    );
+    final max = rows.first['m'];
+    final base = max is int ? max : 0;
+    return (base + 1).toString();
+  }
+
+  /// 把「跳过」这件事记进 sync_conflict，绝不让它无声消失。
+  Future<void> _recordSkippedConflict(
+    Transaction txn,
+    SyncEvent event, {
+    required int originTime,
+  }) async {
+    await txn.insert('sync_conflict', {
+      'table_name': event.table,
+      'entity_uid': event.uid,
+      'local_payload': null,
+      'remote_payload': jsonEncode(event.row ?? const <String, Object?>{}),
+      'local_time': null,
+      'remote_time': originTime,
+      'created_at': DateTime.now().toIso8601String(),
+      'resolution': 'skipped',
+    });
   }
 
   /// 外键依赖排序：被引用的表先应用。

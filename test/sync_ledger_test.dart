@@ -312,4 +312,163 @@ void main() {
       expect(row.first['group_id'], 0);
     });
   });
+  group('逐条容错（唯一索引撞车不再毁掉整批）', () {
+    // 回归用例：students.student_number 上有唯一索引，两台设备的自动学号
+    // 都从 1 开始，因此「两边各自离线加了一名学号 1 的学生」必然撞车。
+    // 旧实现会让整批事务回滚 → kPulledSeq 不推进 → 永久卡死。
+    test('学号撞车时只跳过这一条，同批其它事件照常落库', () async {
+      final g = await addGroup('B 的班');
+      await DatabaseHelper.instance.insertStudent({
+        'name': 'B 同学',
+        'student_number': '1',
+        'group_id': g,
+        'include_in_group_total': 1,
+      });
+
+      final gUid = 'remote-group-uid';
+      final applied = await SyncRepository.instance.applyBatch(
+        SyncBatch(
+          seq: 1,
+          sourceDevice: 'devA',
+          originTime: 1,
+          events: [
+            SyncEvent(
+              table: 'groups',
+              uid: gUid,
+              op: SyncOp.insert,
+              row: {'id': 1, 'name': 'A 的班'},
+            ),
+            SyncEvent(
+              table: 'students',
+              uid: 'remote-student-uid',
+              op: SyncOp.insert,
+              row: {
+                'id': 1,
+                'name': 'A 同学',
+                'student_number': '1',
+                'group_uid': gUid,
+                'include_in_group_total': 1,
+              },
+            ),
+          ],
+        ),
+      );
+
+      final db = await DatabaseHelper.instance.database;
+      final groups = await db.query('groups');
+      final students = await db.query('students');
+      expect(
+        groups.map((r) => r['name']),
+        containsAll(['B 的班', 'A 的班']),
+        reason: '同批的 groups 事件不能被学生学号冲突拖累',
+      );
+      final remote = students.firstWhere((r) => r['name'] == 'A 同学');
+      expect(remote['student_number'], isNot('1'), reason: '应当自动改号后落库');
+      expect(applied, 2);
+    });
+
+    test('改号后新学号不与既有学号冲突', () async {
+      final g = await addGroup('班');
+      for (final n in ['1', '2', '5']) {
+        await DatabaseHelper.instance.insertStudent({
+          'name': '学生$n',
+          'student_number': n,
+          'group_id': g,
+          'include_in_group_total': 1,
+        });
+      }
+
+      await SyncRepository.instance.applyBatch(
+        SyncBatch(
+          seq: 2,
+          sourceDevice: 'devA',
+          originTime: 2,
+          events: [
+            SyncEvent(
+              table: 'students',
+              uid: 'remote-student-uid-2',
+              op: SyncOp.insert,
+              row: {
+                'id': 9,
+                'name': '远道而来',
+                'student_number': '1',
+                'group_uid': 'no-such-group',
+                'include_in_group_total': 1,
+              },
+            ),
+          ],
+        ),
+      );
+
+      final db = await DatabaseHelper.instance.database;
+      final rows = await db.query('students', orderBy: 'student_number');
+      final numbers = rows.map((r) => r['student_number']).toList();
+      expect(numbers.toSet().length, numbers.length, reason: '学号必须仍然唯一');
+      expect(numbers, contains('6'), reason: '取 MAX+1 = 6');
+    });
+
+    test('无法自动补救的唯一列（日期）留痕并跳过，不中断整批', () async {
+      await SyncRepository.instance.applyBatch(
+        SyncBatch(
+          seq: 3,
+          sourceDevice: 'devA',
+          originTime: 3,
+          events: [
+            SyncEvent(
+              table: 'schedule_adjustment',
+              uid: 'adj-1',
+              op: SyncOp.insert,
+              row: {
+                'id': 1,
+                'date': '2026-12-01',
+                'weekday': 1,
+                'created_at': '2026-12-01T00:00:00',
+              },
+            ),
+          ],
+        ),
+      );
+      final before = await SyncRepository.instance.conflictCount();
+
+      await SyncRepository.instance.applyBatch(
+        SyncBatch(
+          seq: 4,
+          sourceDevice: 'devA',
+          originTime: 4,
+          events: [
+            SyncEvent(
+              table: 'schedule_adjustment',
+              uid: 'adj-2',
+              op: SyncOp.insert,
+              row: {
+                'id': 2,
+                'date': '2026-12-01',
+                'weekday': 2,
+                'created_at': '2026-12-01T00:00:00',
+              },
+            ),
+            SyncEvent(
+              table: 'groups',
+              uid: 'g-after-bad',
+              op: SyncOp.insert,
+              row: {'id': 7, 'name': '排在后面的事件'},
+            ),
+          ],
+        ),
+      );
+
+      final db = await DatabaseHelper.instance.database;
+      final groups = await db.query('groups');
+      expect(
+        groups.map((r) => r['name']),
+        contains('排在后面的事件'),
+        reason: '坏事件之后的事件必须照常应用',
+      );
+      expect(
+        await SyncRepository.instance.conflictCount(),
+        before + 1,
+        reason: '跳过的必须留痕，不能无声消失',
+      );
+    });
+  });
 }

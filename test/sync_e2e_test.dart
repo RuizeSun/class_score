@@ -175,4 +175,67 @@ void main() {
       3,
     );
   });
+
+  test('两台机器学号撞车时，同步不会卡死（整批回滚 → 逐条容错）', () async {
+    // 这条对应真机上会发生的情形：两个老师各自离线加了一名学号 1 的学生，
+    // 再次同步时 B 收到 A 的批次。旧实现会让整批回滚、kPulledSeq 不推进，
+    // 于是每次同步都撞在同一个地方，永远好不了。
+    await useDevice(dirA);
+    final gA = await DatabaseHelper.instance.insertGroup({'name': 'A 班'});
+    await DatabaseHelper.instance.insertStudent({
+      'name': 'A 同学',
+      'student_number': '1',
+      'group_id': gA,
+      'include_in_group_total': 1,
+    });
+      final groupUid = (await DatabaseHelper.instance.entityUidOf('groups', gA))!;
+      final studentUid =
+          (await DatabaseHelper.instance.entityUidOf('students', 1))!;
+
+      await useDevice(dirB);
+      final gB = await DatabaseHelper.instance.insertGroup({'name': 'B 班'});
+      await DatabaseHelper.instance.insertStudent({
+        'name': 'B 同学',
+        'student_number': '1',
+        'group_id': gB,
+        'include_in_group_total': 1,
+      });
+
+      final applied = await SyncRepository.instance.applyBatch(
+        SyncBatch(
+          seq: 1,
+          sourceDevice: 'deviceA',
+          originTime: 1,
+          events: [
+            SyncEvent(
+              table: 'groups',
+              uid: groupUid,
+              op: SyncOp.insert,
+              row: {'id': 1, 'name': 'A 班'},
+            ),
+            SyncEvent(
+              table: 'students',
+              uid: studentUid,
+              op: SyncOp.insert,
+              row: {
+                'id': 1,
+                'name': 'A 同学',
+                'student_number': '1',
+                'group_uid': groupUid,
+                'include_in_group_total': 1,
+              },
+            ),
+          ],
+        ),
+      );
+
+      final db = await DatabaseHelper.instance.database;
+      final groups = await db.query('groups');
+      final students = await db.query('students');
+      expect(applied, 2, reason: '两条都该落库（学号那条改号后落）');
+      expect(groups.map((r) => r['name']), containsAll(['A 班', 'B 班']));
+      expect(students, hasLength(2));
+      final numbers = students.map((r) => r['student_number']).toList();
+      expect(numbers.toSet().length, 2, reason: '学号必须仍然唯一');
+    });
 }
