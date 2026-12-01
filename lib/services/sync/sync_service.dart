@@ -259,6 +259,10 @@ class SyncService extends ChangeNotifier {
         _state.copyWith(
           phase: SyncPhase.idle,
           message: '已同步',
+          // 「有 N 条没能落库」必须说出口：不说的话用户只会发现名单里少了人，
+          // 然后怀疑是同步把数据弄丢了。
+          skippedCount: SyncRepository.instance.lastSkippedEvents,
+          decision: SyncDecision.none,
           lastSyncAt: DateTime.now(),
           pendingCount: pending,
           clearError: true,
@@ -293,8 +297,14 @@ class SyncService extends ChangeNotifier {
     S3Client client,
     SyncPaths paths, {
     bool allowNewDevice = true,
+    bool ignoreEpoch = false,
   }) async {
-    await _pull(client, paths, allowNewDevice: allowNewDevice);
+    await _pull(
+      client,
+      paths,
+      allowNewDevice: allowNewDevice,
+      ignoreEpoch: ignoreEpoch,
+    );
     // 需要用户确认时不要继续往上写：先让用户决定用哪边的数据。
     if (_state.phase != SyncPhase.needsAttention) {
       await _push(client, paths);
@@ -317,11 +327,50 @@ class SyncService extends ChangeNotifier {
   Future<void> _pull(
     S3Client client,
     SyncPaths paths, {
+    bool ignoreEpoch = false,
     bool allowNewDevice = true,
   }) async {
     final pointer = await _readPointer(client, paths);
     // 云端还是空的：本机成为第一个发布者，push 会建快照。
     if (pointer == null) return;
+
+    // ---- 世代判据：先于一切其它判断 ----
+    //
+    // 这一条**不能**放在水位判断之后。「云端内容被换掉了」和「我还落后」
+    // 在 seq 上长得一模一样（seq 只增不减），只有 epoch 能区分。而两者的
+    // 正确处置完全相反：落后要追，被换掉要停。判反了就是拿本机数据去覆盖
+    // 别人刚整理好的库，或者反过来被别人覆盖，且不会报任何错。
+    final localEpoch = await SyncRepository.instance.readString(
+      SyncRepository.kBoundEpoch,
+    );
+    final remoteEpoch = pointer.epoch;
+    // 只有「两边都非空且不相等」才算世代变化：老版本写出的指针没有这个
+    // 字段（空串），本机也还什么都没记过，此时应当照常同步，并在下面把
+    // 云端世代认下来。
+    if (!ignoreEpoch &&
+        remoteEpoch.isNotEmpty &&
+        localEpoch != remoteEpoch) {
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.needsAttention,
+          decision: SyncDecision.epochChanged,
+          message: '云端的数据已经被换过（可能来自另一台设备的重新选择），'
+              '本机与它不再对应同一份数据。请选择保留哪一端。',
+          remoteSummary: await _describeRemote(client, paths, pointer),
+          remoteSeq: pointer.seq,
+          clearProgress: true,
+        ),
+      );
+      return;
+    }
+    // 本机还没记过世代、云端有：认下来。老用户升级上来时走这条，
+    // 不会被无端拦一次。
+    if ((localEpoch.isEmpty || ignoreEpoch) && remoteEpoch.isNotEmpty) {
+      await SyncRepository.instance.writeString(
+        SyncRepository.kBoundEpoch,
+        remoteEpoch,
+      );
+    }
 
     final applied = await SyncRepository.instance.readInt(
       SyncRepository.kPulledSeq,
@@ -339,8 +388,10 @@ class SyncService extends ChangeNotifier {
         _emit(
           _state.copyWith(
             phase: SyncPhase.needsAttention,
-            message: '云端已有其他设备的数据。可在「多端同步」里选择用云端数据开始，'
-                '或保留本机数据并同步。',
+            decision: SyncDecision.firstJoin,
+            message: '云端已有其他设备的数据，本机也有数据。请选择保留哪一端，'
+                '或把两边合并。',
+            remoteSummary: await _describeRemote(client, paths, pointer),
             remoteSeq: pointer.seq,
             clearProgress: true,
           ),
@@ -408,6 +459,63 @@ class SyncService extends ChangeNotifier {
     }
   }
 
+  /// 云端现状摘要：摆在决策按钮旁边，让用户不是「闭眼选一个」。
+  ///
+  /// 只读几个对象就够（指针 + 快照清单），不下载整库：这一步发生在需要用户
+  /// 停下来的时候，让他等半分钟再看到选项没有意义。
+  Future<String> _describeRemote(
+    S3Client client,
+    SyncPaths paths,
+    SyncPointer pointer,
+  ) async {
+    final parts = <String>[];
+    try {
+      final manifestBytes = pointer.snapshotKey == null
+          ? null
+          : await client.getObject(
+              pointer.snapshotKey!.endsWith('.json')
+                  ? pointer.snapshotKey!
+                  : '${pointer.snapshotKey}.json',
+            );
+      if (manifestBytes != null) {
+        final manifest = SnapshotManifest.fromJson(
+          jsonDecode(utf8.decode(manifestBytes)) as Map<String, dynamic>,
+        );
+        if (manifest != null) {
+          if (manifest.createdAt > 0) {
+            parts.add('云端快照生成于 ${_formatTime(manifest.createdAt)}');
+          }
+          if (manifest.deviceId.isNotEmpty) {
+            parts.add('来自设备 ${manifest.deviceId}');
+          }
+          if (manifest.appVersion.isNotEmpty) {
+            parts.add('版本 ${manifest.appVersion}');
+          }
+        }
+      }
+      if (pointer.updatedAt > 0) {
+        parts.add('最后更新 ${_formatTime(pointer.updatedAt)}');
+      }
+      if (pointer.epoch.isNotEmpty) {
+        parts.add('数据世代 ${pointer.epoch.substring(0, pointer.epoch.length > 6 ? 6 : pointer.epoch.length)}');
+      }
+      parts.add('已发布 ${pointer.seq} 段变更');
+    } catch (error) {
+      debugPrint('读取云端摘要失败（不影响选择）：$error');
+    }
+    return parts.join(' · ');
+  }
+
+  static String _formatTime(int millis) {
+    final dt = DateTime.fromMillisecondsSinceEpoch(millis);
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${dt.year}-${two(dt.month)}-${two(dt.day)} '
+        '${two(dt.hour)}:${two(dt.minute)}';
+  }
+
+  /// 生成一个新的云端世代标识（换掉云端内容时用）。
+  static String newEpoch() => _ulid();
+
   /// 本地有多少条业务数据（判断「新装 vs 已有数据」）。
   Future<int> _localBusinessRowCount() async {
     final db = await DatabaseHelper.instance.database;
@@ -463,6 +571,13 @@ class SyncService extends ChangeNotifier {
     // 首同步必须发【全量】而不是增量——本地可能已有好几个学期的数据，而它们
     // 从来没产生过变更日志（那时同步还没开），只发增量会让对端拿到空库。
     if (pointer == null && neverPublished) {
+      // 空空间的第一位发布者顺手立一个世代。这里若留空，云端指针就永远
+      // 没有 epoch，后面「云端被换过」的判据也就永远不成立。
+      final epoch = newEpoch();
+      await SyncRepository.instance.writeString(
+        SyncRepository.kBoundEpoch,
+        epoch,
+      );
       // 先记住「看到哪儿了」，再开始读。上传动辄几十秒，这期间用户还在记分；
       // 若事后才取 maxLogId 去删日志，那段时间新产生的变更会被一起抹掉，
       // 对端就永远收不到——这是那种不会报错、只会「少了几条记录」的丢数据。
@@ -474,18 +589,7 @@ class SyncService extends ChangeNotifier {
       // 首同步最常见的「卡住观感」就出在这一步：几万行要逐行取 uid 并编码，
       // 期间没有任何网络请求。所以这里必须报一条「正在整理」的进度，
       // 否则用户看到的只是一个不动的转圈。
-      _report('正在整理本机数据（首次同步会久一些）…', 0);
-      final seed = await repo.buildSeedEvents();
-      if (seed.isNotEmpty) {
-        await _publishBatches(client, paths, device, seed);
-      }
-      await repo.markPublished(
-        seedCutoff,
-        await repo.readInt(SyncRepository.kPushedSeq),
-      );
-      _report('正在生成整库快照…', 0);
-      await _publishSnapshot(client, paths, device);
-      await _writePointer(client, paths, device);
+      await _publishEverything(client, paths, device, seedCutoff);
       return;
     }
 
@@ -537,6 +641,31 @@ class SyncService extends ChangeNotifier {
     }
     await _writePointer(client, paths, device);
   }
+
+  /// 首发布：整理全量种子 → 分批上传 → 拍快照 → 写指针。
+  ///
+  /// 抽出来是因为「首次接入」和「选择仅保留本机」走的是同一条路：都要求
+  /// 把本机现有的一切完整地推上去，而不是发增量。
+  Future<void> _publishEverything(
+    S3Client client,
+    SyncPaths paths,
+    String device,
+    int seedCutoff,
+  ) async {
+    _report('正在整理本机数据（首次同步会久一些）…', 0);
+    final seed = await SyncRepository.instance.buildSeedEvents();
+    if (seed.isNotEmpty) {
+      await _publishBatches(client, paths, device, seed);
+    }
+    await SyncRepository.instance.markPublished(
+      seedCutoff,
+      await SyncRepository.instance.readInt(SyncRepository.kPushedSeq),
+    );
+    _report('正在生成整库快照…', 0);
+    await _publishSnapshot(client, paths, device);
+    await _writePointer(client, paths, device);
+  }
+
 
   /// 清理已经没用的 journal：只留最近 [kKeepJournals] 段。
   ///
@@ -670,6 +799,11 @@ class SyncService extends ChangeNotifier {
       snapshotSeq: max(existing?.snapshotSeq ?? 0, snapshotSeq),
       updatedAt: DateTime.now().millisecondsSinceEpoch,
       appVersion: await _appVersion(),
+      epoch: (existing?.epoch ?? '').isNotEmpty
+          ? existing!.epoch
+          : await SyncRepository.instance.readString(
+              SyncRepository.kBoundEpoch,
+            ),
     );
     await client.putObject(
       paths.metaKey,
@@ -736,6 +870,11 @@ class SyncService extends ChangeNotifier {
                 snapshotSeq: seq,
                 updatedAt: DateTime.now().millisecondsSinceEpoch,
                 appVersion: await _appVersion(),
+                epoch: (current?.epoch ?? '').isNotEmpty
+                    ? current!.epoch
+                    : await SyncRepository.instance.readString(
+                        SyncRepository.kBoundEpoch,
+                      ),
               ).toJson(),
             ),
           ),
@@ -746,6 +885,162 @@ class SyncService extends ChangeNotifier {
         final file = File(local);
         if (await file.exists()) await file.delete();
       } catch (_) {}
+    }
+  }
+
+  // ---- 需要用户决定的三种处置 ----
+
+  /// 用户选择「仅保留本机」：把云端整份换成本机这一份。
+  ///
+  /// 做法上是「开一个新世代」而不是「删掉云端再传」：
+  /// - 云端 journal 不删，老设备若还留着旧指针也只会看到 epoch 变了、
+  ///   停在提示上，不会被静默覆盖；
+  /// - 新世代从「当前 seq + 1」继续编号，不归零，也就不会和旧对象撞键；
+  /// - 本机 pulled_seq 直接置为当前指针的 seq，表示「旧世的日志我不追了」，
+  ///   否则下次同步会把别人那套数据又拉回来。
+  ///
+  /// 全程不动本机业务数据，所以不需要先备份；但云端那份会被替换，属于
+  /// 破坏性操作，UI 必须二次确认（见设置页）。
+  Future<String?> keepLocal() async {
+    final config = await _config();
+    if (config == null) return '尚未配置同步';
+    _running = true;
+    final client = S3Client(config);
+    final paths = SyncPaths(config);
+    try {
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.syncing,
+          message: '正在以本机数据建立新的云端世代…',
+          progress: const SyncProgress(label: '正在连接云端…', done: 0, total: 0),
+          decision: SyncDecision.none,
+          clearError: true,
+        ),
+      );
+      final device = await DatabaseHelper.instance.syncDeviceId();
+      final pointer = await _readPointer(client, paths);
+      final epoch = newEpoch();
+
+      // 先记下「旧日志到哪为止」，再把自己的全量推上去。
+      final base = pointer?.seq ?? 0;
+      await SyncRepository.instance.writeInt(SyncRepository.kPulledSeq, base);
+      await SyncRepository.instance.writeInt(SyncRepository.kPushedSeq, base);
+      await SyncRepository.instance.writeString(
+        SyncRepository.kBoundEpoch,
+        epoch,
+      );
+      // 云端指针先写上（带新 epoch），后面的批次才有一个「同一世代」的家。
+      await client.putObject(
+        paths.metaKey,
+        Uint8List.fromList(
+          utf8.encode(
+            jsonEncode(
+              SyncPointer(
+                seq: base,
+                snapshotKey: null,
+                snapshotSeq: 0,
+                updatedAt: DateTime.now().millisecondsSinceEpoch,
+                appVersion: await _appVersion(),
+                epoch: epoch,
+              ).toJson(),
+            ),
+          ),
+        ),
+      );
+
+      // 全量重播。seedCutoff 取当前日志上界：这之前的一切都已经包含在
+      // 这次的全量里，之后再产生的改动照常按增量走。
+      final seedCutoff = await SyncRepository.instance.maxLogId();
+      await _publishEverything(client, paths, device, seedCutoff);
+
+      final pending = await SyncRepository.instance.pendingCount();
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.idle,
+          message: '已用本机数据重建云端，其他设备下次同步时会再问你一次',
+          lastSyncAt: DateTime.now(),
+          pendingCount: pending,
+          decision: SyncDecision.none,
+          clearError: true,
+          clearProgress: true,
+          lastAppliedSeq: base,
+          lastPublishedSeq: await SyncRepository.instance.readInt(
+            SyncRepository.kPushedSeq,
+          ),
+          remoteSeq: await SyncRepository.instance.readInt(
+            SyncRepository.kPushedSeq,
+          ),
+        ),
+      );
+      return null;
+    } catch (error) {
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.error,
+          lastError: _describe(error),
+          clearProgress: true,
+        ),
+      );
+      return '建立新世代失败：${_describe(error)}';
+    } finally {
+      client.close();
+      _running = false;
+    }
+  }
+
+  /// 用户选择「仅保留云端」：用云端整份替换本机。
+  ///
+  /// 与 [restoreFromCloud] 的区别是这里会把本机旧库**存档**（discarded-*），
+  /// 并且替换完成后关掉同步——用户既然放弃本机数据，就该先停下来，让人
+  /// 确认结果无误再手动开启，而不是立刻接着双向同步。
+  Future<String?> keepRemote() async {
+    final error = await restoreFromCloud(archivePrevious: true);
+    if (error != null) return error;
+    await disable();
+    return null;
+  }
+
+  /// 用户选择「合并」：两边数据都留下，按 uid 对齐，冲突留痕。
+  ///
+  /// 只是跳过「新设备」拦截走正常的一拉一推。真正棘手的是唯一索引：
+  /// 学号撞车由 [SyncRepository.applyBatch] 的改号补救处理，日期类的
+  /// 冲突会留痕给用户看。
+  Future<String?> mergeRemote() async {
+    final config = await _config();
+    if (config == null) return '尚未配置同步';
+    _running = true;
+    final client = S3Client(config);
+    final paths = SyncPaths(config);
+    try {
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.syncing,
+          message: '正在把两端数据合并…',
+          progress: const SyncProgress(label: '正在连接云端…', done: 0, total: 0),
+          decision: SyncDecision.none,
+          clearError: true,
+        ),
+      );
+      // ignoreEpoch：用户已经明确选了「合并」，世代不同不再是拦路理由，
+      // 这里反而要认下云端的世代（push 时原样带回去）。
+      await _pull(client, paths, allowNewDevice: false, ignoreEpoch: true);
+      if (_state.phase != SyncPhase.needsAttention) {
+        await _push(client, paths);
+      }
+      notifyListeners();
+      return null;
+    } catch (error) {
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.error,
+          lastError: _describe(error),
+          clearProgress: true,
+        ),
+      );
+      return '合并失败：${_describe(error)}';
+    } finally {
+      client.close();
+      _running = false;
     }
   }
 
@@ -775,7 +1070,12 @@ class SyncService extends ChangeNotifier {
       if (error != null) return error;
     } else {
       // 没有可用快照：照常拉增量，但跳过「新设备」的拦截。
-      await _pullAndPush(client, paths, allowNewDevice: false);
+      await _pullAndPush(
+        client,
+        paths,
+        allowNewDevice: false,
+        ignoreEpoch: true,
+      );
     }
     await syncNow();
     return null;
@@ -785,7 +1085,10 @@ class SyncService extends ChangeNotifier {
   ///
   /// 顺序即安全：下载 → 完整性校验 → 本地先留快照 → 关库替换 → 重开。
   /// 任何一步失败都保持原库可用（BackupService.restoreBackup 内部已实现回滚）。
-  Future<String?> restoreFromCloud({String? snapshotKey}) async {
+  Future<String?> restoreFromCloud({
+    String? snapshotKey,
+    bool archivePrevious = false,
+  }) async {
     final config = await _config();
     if (config == null) return '尚未配置同步';
     final client = S3Client(config);
@@ -829,11 +1132,22 @@ class SyncService extends ChangeNotifier {
 
       // restoreBackup 内部会：校验 integrity_check → 本地留档 → 关库替换 → 重开，
       // 失败自动回滚。这正是「不丢数据」要的顺序，不要在别处重写一遍。
-      final restored = await BackupService.instance.restoreBackup(target);
+      final restored = await BackupService.instance.restoreBackup(
+        target,
+        archivePrevious: archivePrevious,
+      );
       if (!restored) return '云端快照无法打开或完整性检查未通过，已回滚到原数据';
       final seq = pointer?.snapshotSeq ?? 0;
       await SyncRepository.instance.writeInt(SyncRepository.kPulledSeq, seq);
       await SyncRepository.instance.writeInt(SyncRepository.kSnapshotSeq, seq);
+      // 认下云端世代：刚把本机换成了云端这份，再拿旧 epoch 去比就会误判成
+      // 「世代变了」，把用户刚做完的选择又问一遍。
+      if (pointer != null && pointer.epoch.isNotEmpty) {
+        await SyncRepository.instance.writeString(
+          SyncRepository.kBoundEpoch,
+          pointer.epoch,
+        );
+      }
       await DatabaseHelper.instance.reloadAll();
       return null;
     } catch (error) {

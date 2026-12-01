@@ -259,13 +259,27 @@ class BackupService {
   /// 恢复是**整库替换**，所以顺序必须是：先把当前库留档 → 校验备份可用 →
   /// 关库 → 清掉 -wal/-shm → 覆盖 → 重开。任何一步失败都把原库放回去，
   /// 绝不会出现「恢复到一半，两边都不完整」。
-  Future<bool> restoreBackup(String backupPath) async {
+  ///
+  /// [archivePrevious] 为 true 时，被替换掉的原库会被**存档**到备份目录
+  /// （`discarded-<时间>.db`），而不是失败回滚时临时用的 .before-restore。
+  /// 多端同步里「仅保留云端」必须走这条路：我们承诺过用户可以再把本机那份
+  /// 数据找回来，那就不能像默认路径那样成功后把它删掉。
+  Future<bool> restoreBackup(
+    String backupPath, {
+    bool archivePrevious = false,
+  }) async {
     final dbPath = DatabaseHelper.instance.dbPath;
     final stamp = DateTime.now()
         .toIso8601String()
         .replaceAll(':', '-')
         .replaceAll('.', '-');
-    final previous = '$dbPath.before-restore-$stamp';
+    final previous = archivePrevious
+        ? p.join(backupDir, 'discarded-$stamp.db')
+        : '$dbPath.before-restore-$stamp';
+
+    // 存档要写进备份目录，先保证目录在（restoreBackup 平时不走这条路，
+    // 只有「仅保留云端」这类要长期保住旧库的场景才需要）。
+    if (archivePrevious) await ensureBackupDir();
 
     // 1. 校验备份本身：打不开或完整性检查不过的直接拒绝，别拿坏文件去覆盖。
     if (!await _isUsableDatabase(backupPath)) {
@@ -290,7 +304,9 @@ class BackupService {
       await DatabaseHelper.instance.database;
       await DatabaseHelper.instance.reloadAll();
 
-      if (hadPrevious) {
+      // 只有「不需要存档」的临时留档才删；用户显式要求保留的必须留着，
+      // 否则我们承诺的「舍弃后仍可恢复」就是一句空话。
+      if (hadPrevious && !archivePrevious) {
         try {
           await File(previous).delete();
         } catch (_) {}
@@ -353,7 +369,25 @@ class BackupService {
     }
   }
 
-  /// Delete all backup files
+  /// 「曾舍弃的数据库」存档（同步里选择「仅保留云端」时留下的本机旧库）。
+  ///
+  /// 与普通自动备份分开放、单独命名，是为了**不让它们被 50 份滚动上限
+  /// 清掉**：用户之所以敢点「舍弃本机数据」，凭的就是这份文件还在。
+  Future<List<File>> listDiscardedBackups() async {
+    await ensureBackupDir();
+    final dir = Directory(backupDir);
+    if (!await dir.exists()) return const [];
+    final files = <File>[];
+    await for (final entity in dir.list()) {
+      if (entity is File && p.basename(entity.path).startsWith('discarded-')) {
+        files.add(entity);
+      }
+    }
+    files.sort((a, b) => b.path.compareTo(a.path));
+    return files;
+  }
+
+  /// 删除全部备份文件
   Future<void> clearAllBackups() async {
     await ensureBackupDir();
     final dir = Directory(backupDir);

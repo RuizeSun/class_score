@@ -3,8 +3,10 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
 
 import '../../database/database_helper.dart';
+import '../../services/backup_service.dart';
 import '../../services/sync/s3_client.dart';
 import '../../services/sync/sync_config_file.dart';
 import '../../services/sync/sync_config_store.dart';
@@ -50,6 +52,7 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
   String? _testResult;
   bool _testOk = false;
   int _conflictCount = 0;
+  List<File> _discarded = const [];
   SyncPhase? _lastPhase;
 
   @override
@@ -75,6 +78,11 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
     if (!mounted) return;
     // 同步期间每上报一次进度都会 notify（首同步几十次）。冲突数只跟
     // 「有没有应用远端事件」有关，不必每次都去查一遍库；只在阶段切换时补查。
+    // 开关的真实状态以服务为准：keepRemote / 换回旧库都会在别处关掉同步，
+    // 只信本地 _enabled 的话，界面会一直显示「已开启」而实际早就停了。
+    if (_enabled != SyncService.instance.enabled) {
+      _enabled = SyncService.instance.enabled;
+    }
     final phase = SyncService.instance.state.phase;
     final phaseChanged = phase != _lastPhase;
     _lastPhase = phase;
@@ -110,6 +118,7 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
         _loading = false;
       });
       await _refreshConflictCount();
+      await _refreshDiscarded();
     } catch (_) {
       if (!mounted) return;
       setState(() => _loading = false);
@@ -500,19 +509,127 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
     }
   }
 
-  /// 首次接入：用户明确选择「用云端数据开始」。
-  Future<void> _adoptRemote() async {
+  Future<void> _keepLocal() async {
+    final confirmed = await _confirm(
+      title: '用本机数据覆盖云端？',
+      body: '云端现在那一份会被替换成本机的数据，其他设备下次同步时会看到'
+          '「云端被换过」并需要重新选择。\n\n'
+          '本机的数据不会被动到，且替换前会自动在本地留一份快照。',
+      confirmLabel: '确定用本机',
+    );
+    if (!confirmed) return;
+    await _runDecision(() => SyncService.instance.keepLocal(), '已用本机数据重建云端');
+  }
+
+  Future<void> _keepRemote() async {
+    final confirmed = await _confirm(
+      title: '用云端数据覆盖本机？',
+      body: '本机现在的学生、分组与评分记录会被云端那份替换掉，同步会随即关闭。\n\n'
+          '被替换的本机数据会存成「曾舍弃的数据库」，之后可以一键换回来。',
+      confirmLabel: '确定用云端',
+    );
+    if (!confirmed) return;
+    await _runDecision(
+      () => SyncService.instance.keepRemote(),
+      '已用云端数据替换本机，同步已关闭',
+    );
+    await _refreshDiscarded();
+  }
+
+  Future<void> _merge() async {
+    final confirmed = await _confirm(
+      title: '把两端数据合并？',
+      body: '云端的和本机的数据会同时出现在这份库里。\n\n'
+          '学生的身份按内部 uid 区分，不会串人；学号撞车时会自动给后来的一条'
+          '换一个新学号；同一天有不同调休安排这类改不了号的冲突会留痕，'
+          '在下面的「同步冲突」里能看到。',
+      confirmLabel: '确定合并',
+    );
+    if (!confirmed) return;
+    await _runDecision(() => SyncService.instance.mergeRemote(), '已合并两端数据');
+  }
+
+  Future<void> _runDecision(
+    Future<String?> Function() action,
+    String successText,
+  ) async {
     setState(() => _busy = true);
     try {
-      final error = await SyncService.instance.adoptRemote();
+      final error = await action();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error ?? '已用云端数据开始同步')),
+        SnackBar(content: Text(error ?? successText)),
       );
+      await _refreshConflictCount();
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
+
+  Future<bool> _confirm({
+    required String title,
+    required String body,
+    required String confirmLabel,
+  }) async {
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Text(body),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(confirmLabel),
+          ),
+        ],
+      ),
+    );
+    return result == true && mounted;
+  }
+
+  Future<void> _refreshDiscarded() async {
+    try {
+      final files = await BackupService.instance.listDiscardedBackups();
+      if (!mounted) return;
+      setState(() => _discarded = files);
+    } catch (_) {}
+  }
+
+  Future<void> _restoreDiscarded(File file) async {
+    final confirmed = await _confirm(
+      title: '换回这份数据？',
+      body: '当前库会被这份文件整库替换，同步会随即关闭——'
+          '因为这份数据与云端已经对应不上，需要你之后再手动开启并重新选择。\n\n'
+          '当前库同样会先存档，不会丢。',
+      confirmLabel: '确定换回',
+    );
+    if (!confirmed) return;
+    setState(() => _busy = true);
+    try {
+      final restored = await BackupService.instance.restoreBackup(
+        file.path,
+        archivePrevious: true,
+      );
+      // 换回旧库后必须关同步：本机水位与云端已经对不上，带着旧水位继续同步
+      // 等于把刚找回来的数据又推错地方。
+      await SyncService.instance.disable();
+      await DatabaseHelper.instance.reloadAll();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(restored ? '已换回该份数据，同步已关闭' : '这份文件无法使用，已保持原数据'),
+        ),
+      );
+      await _refreshDiscarded();
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
 
   Future<void> _restoreFromCloud() async {
     final confirmed = await showDialog<bool>(
@@ -628,19 +745,34 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
               ),
             ),
           ],
-          // 需要用户拿主意的时候（云端已有别的设备的数据 / 落后太多），
-          // 直接把决定摆在按钮上，别让用户去猜「那我该怎么同步」。
+          // 需要用户拿主意的时候，直接把**每一个**出口都摆出来。
+          //
+          // 这里曾经只渲染「用云端数据开始」一个按钮，而提示文案却写着
+          // 「或保留本机数据并同步」——用户点「立即同步」只会撞回同一提示，
+          // 变成死循环。文案里提到的每个选择都必须有对应的按钮。
           if (state.phase == SyncPhase.needsAttention) ...[
             const SizedBox(height: 8),
             Text(
               state.message,
               style: const TextStyle(fontSize: SettingsLayout.hintFontSize),
             ),
-            const SizedBox(height: 8),
-            GlassActionButton.icon(
-              onPressed: _busy ? null : _adoptRemote,
-              icon: const Icon(Icons.cloud_sync, size: 16),
-              label: const Text('用云端数据开始'),
+            if (state.remoteSummary.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                state.remoteSummary,
+                style: TextStyle(
+                  fontSize: SettingsLayout.hintFontSize,
+                  color: Theme.of(context).hintColor,
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+            _DecisionButtons(
+              decision: state.decision,
+              busy: _busy,
+              onKeepLocal: _keepLocal,
+              onKeepRemote: _keepRemote,
+              onMerge: _merge,
             ),
           ],
           if (state.pendingCount > 0) ...[
@@ -793,6 +925,43 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
           ),
         ],
 
+        // ---- 曾舍弃的数据库：选了「仅保留云端」之后的那份本机数据 ----
+        if (_discarded.isNotEmpty) ...[
+          const Divider(height: 32),
+          const SettingsSectionTitle(
+            title: '曾舍弃的数据库',
+            subtitle: '在多端同步里选择「仅保留云端」时，原来的本机数据被存成了下面这些文件。'
+                '点一下即可整库换回，换回后同步会自动关闭。',
+          ),
+          const SizedBox(height: 8),
+          for (final file in _discarded)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.archive_outlined,
+                    size: 16,
+                    color: Theme.of(context).hintColor,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      p.basename(file.path).replaceFirst('discarded-', ''),
+                      style: const TextStyle(
+                        fontSize: SettingsLayout.hintFontSize,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: _busy ? null : () => _restoreDiscarded(file),
+                    child: const Text('换回这一份'),
+                  ),
+                ],
+              ),
+            ),
+        ],
+
         // ---- 第三块：冲突（只有真出现时才占位置）----
         if (_conflictCount > 0) ...[
           const Divider(height: 32),
@@ -806,6 +975,71 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
             child: Text('$_conflictCount 条记录保留了本机内容'),
           ),
         ],
+      ],
+    );
+  }
+}
+
+/// 需要用户拿主意时摆出来的三个出口。
+///
+/// 为什么三个都摆：这四个字（仅保留云端 / 仅保留本机 / 合并）各自对应
+/// 完全不同的数据后果，藏起任何一个，用户就只能点唯一可见的那个按钮——
+/// 而那个按钮恰好是破坏性最强的一个。
+class _DecisionButtons extends StatelessWidget {
+  const _DecisionButtons({
+    required this.decision,
+    required this.busy,
+    required this.onKeepLocal,
+    required this.onKeepRemote,
+    required this.onMerge,
+  });
+
+  final SyncDecision decision;
+  final bool busy;
+  final VoidCallback onKeepLocal;
+  final VoidCallback onKeepRemote;
+  final VoidCallback onMerge;
+
+  @override
+  Widget build(BuildContext context) {
+    final hint = TextStyle(
+      fontSize: SettingsLayout.hintFontSize,
+      color: Theme.of(context).hintColor,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 12,
+          runSpacing: 8,
+          children: [
+            GlassActionButton.icon(
+              onPressed: busy ? null : onKeepRemote,
+              icon: const Icon(Icons.cloud_download, size: 16),
+              label: const Text('仅保留云端'),
+            ),
+            GlassActionButton.icon(
+              onPressed: busy ? null : onKeepLocal,
+              icon: const Icon(Icons.cloud_upload, size: 16),
+              label: const Text('仅保留本机'),
+            ),
+            GlassActionButton.icon(
+              onPressed: busy ? null : onMerge,
+              icon: const Icon(Icons.merge_type, size: 16),
+              label: const Text('合并两端'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Text(
+          decision == SyncDecision.epochChanged
+              ? '云端那一份已经被别的设备换掉了。选哪一端，另一端都会被替换，'
+                    '但被替换的本机数据会存档可换回。'
+              : '「仅保留云端」会替换本机数据（会存档可换回）；'
+                    '「仅保留本机」会重建云端（其他设备下次要重新选择）；'
+                    '「合并」会把两边数据都留下。',
+          style: hint,
+        ),
       ],
     );
   }

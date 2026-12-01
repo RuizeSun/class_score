@@ -322,11 +322,24 @@ class SyncPointer {
     this.snapshotSeq = 0,
     this.updatedAt = 0,
     this.appVersion = '',
+    this.epoch = '',
   });
 
   /// 云端已发布到的最大 seq。
   final int seq;
   final String? snapshotKey;
+
+  /// 云端「世代」标识。
+  ///
+  /// 解决的是这样一个问题：两台设备共用一个桶，其中一台把自己的数据整个
+  /// 换掉（或另一台选择了「仅保留本机」），云端内容与老成员脑子里的认知
+  /// 就完全对不上了。光看 seq 判不出来——seq 只增不减，换了内容也可能
+  /// 恰好接着往下编号。
+  ///
+  /// 所以每次「换掉云端内容」都换一个新 epoch。设备把见过的 epoch 记在
+  /// sync_meta.bound_epoch 里，**不一致就无条件停下来问用户**，而不是
+  /// 闷头继续同步。
+  final String epoch;
 
   /// 该快照包含到哪个 seq 为止。
   final int snapshotSeq;
@@ -340,6 +353,7 @@ class SyncPointer {
     'snapshotSeq': snapshotSeq,
     'updatedAt': updatedAt,
     'appVersion': appVersion,
+    'epoch': epoch,
   };
 
   static SyncPointer? fromJson(Map<String, dynamic> json) {
@@ -351,12 +365,32 @@ class SyncPointer {
       snapshotSeq: (json['snapshotSeq'] as int?) ?? 0,
       updatedAt: (json['updatedAt'] as int?) ?? 0,
       appVersion: (json['appVersion'] as String?) ?? '',
+      // 老版本写出的指针没有 epoch：留空串，由调用方按「本机也没记录」
+      // 的规则处理，不要把「没有这个字段」当成「世代变了」。
+      epoch: (json['epoch'] as String?) ?? '',
     );
   }
 }
 
 /// 同步阶段：界面只依赖这个枚举 + 一条消息。
+///
+/// [needsAttention] 统一表达「这件事机器不能替用户决定」：首次接入要选
+/// 保留哪一端、云端世代变了要重新选、落后太多要恢复。界面据
+/// [SyncState.decision] 决定摆哪几个按钮，不要靠猜文案。
 enum SyncPhase { disabled, idle, syncing, needsAttention, error }
+
+/// 需要用户拿主意的是哪一类问题。
+enum SyncDecision {
+  /// 没有待决策事项。
+  none,
+
+  /// 首次接入：本机有数据、云端也有别人的数据，必须选保留哪一端。
+  firstJoin,
+
+  /// 云端世代变了（别人重置了云端，或本机选了「仅保留本机」而其他设备
+  /// 还没跟上）：本机记着的 epoch 与云端对不上，继续同步会互相覆盖。
+  epochChanged,
+}
 
 /// 一次同步内部的细分进度。
 ///
@@ -410,6 +444,9 @@ class SyncState {
     this.lastPublishedSeq = 0,
     this.remoteSeq = 0,
     this.progress,
+    this.decision = SyncDecision.none,
+    this.remoteSummary = '',
+    this.skippedCount = 0,
   });
 
   final SyncPhase phase;
@@ -428,6 +465,19 @@ class SyncState {
   /// 当前这一步的细分进度（仅 [SyncPhase.syncing] 时非空）。
   final SyncProgress? progress;
 
+  /// 需要用户选择的是哪一类问题（仅 [SyncPhase.needsAttention] 时有意义）。
+  final SyncDecision decision;
+
+  /// 云端现状的一句话摘要（多少学生/记录、最后更新于何时、来自哪台设备），
+  /// 摆在选项旁边，让用户不是"闭眼选一个"。
+  final String remoteSummary;
+
+  /// 上一批里有多少条**未能应用**（学号撞车等）。
+  ///
+  /// 不是错误、也不阻塞同步，但必须让用户知道，否则「怎么少了几条」会变成
+  /// 一个查不出来的悬案。
+  final int skippedCount;
+
   /// 是否应该显示进度条：同步中且有进度对象。
   bool get showsProgress => phase == SyncPhase.syncing && progress != null;
 
@@ -443,6 +493,9 @@ class SyncState {
     int? remoteSeq,
     SyncProgress? progress,
     bool clearProgress = false,
+    SyncDecision? decision,
+    String? remoteSummary,
+    int? skippedCount,
   }) {
     return SyncState(
       phase: phase ?? this.phase,
@@ -454,6 +507,9 @@ class SyncState {
       lastPublishedSeq: lastPublishedSeq ?? this.lastPublishedSeq,
       remoteSeq: remoteSeq ?? this.remoteSeq,
       progress: clearProgress ? null : (progress ?? this.progress),
+      decision: decision ?? this.decision,
+      remoteSummary: remoteSummary ?? this.remoteSummary,
+      skippedCount: skippedCount ?? this.skippedCount,
     );
   }
 
@@ -469,12 +525,13 @@ class SyncState {
       case SyncPhase.needsAttention:
         return message.isEmpty ? '有冲突需要选择' : message;
       case SyncPhase.idle:
-        if (lastSyncAt == null) return '等待首次同步';
+        final skipped = skippedCount > 0 ? '（$skippedCount 条未能应用）' : '';
+        if (lastSyncAt == null) return '等待首次同步$skipped';
         final diff = DateTime.now().difference(lastSyncAt!);
-        if (diff.inMinutes < 1) return '刚刚同步';
-        if (diff.inHours < 1) return '${diff.inMinutes} 分钟前同步';
-        if (diff.inDays < 1) return '${diff.inHours} 小时前同步';
-        return '${diff.inDays} 天前同步';
+        if (diff.inMinutes < 1) return '刚刚同步$skipped';
+        if (diff.inHours < 1) return '${diff.inMinutes} 分钟前同步$skipped';
+        if (diff.inDays < 1) return '${diff.inHours} 小时前同步$skipped';
+        return '${diff.inDays} 天前同步$skipped';
     }
   }
 }
