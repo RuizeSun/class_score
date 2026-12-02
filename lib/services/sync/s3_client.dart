@@ -98,7 +98,7 @@ class S3Client {
   /// 这一点必须写死：HttpClient.close() 之后再去消费响应流会拿到被截断的
   /// 数据。之前就是先返回 response、再在外面读流，结果大一点的快照下载下来
   /// sha256 对不上（而且不报错，只是「校验不一致」）。
-  Future<({int status, Uint8List bytes})> _send(
+  Future<({int status, Uint8List bytes, Map<String, String> headers})> _send(
     String method,
     String key, {
     Uint8List? body,
@@ -132,7 +132,17 @@ class S3Client {
       await for (final chunk in response) {
         builder.add(chunk);
       }
-      return (status: response.statusCode, bytes: builder.takeBytes());
+      // HEAD 之类的响应没有 body，长度只能从响应头拿。之前 headObject 用
+      // bytes.length 当大小，对 HEAD 永远是 0，等于这个能力从来没生效。
+      final headers = <String, String>{};
+      response.headers.forEach((name, values) {
+        if (values.isNotEmpty) headers[name.toLowerCase()] = values.first;
+      });
+      return (
+        status: response.statusCode,
+        bytes: builder.takeBytes(),
+        headers: headers,
+      );
     } catch (error) {
       // 连接层的失败（DNS / 超时 / 拒绝）原样带出来，不做统一化。
       throw S3Exception('无法连接存储服务', detail: '$error');
@@ -182,14 +192,24 @@ class S3Client {
   }
 
   /// 对象大小；不存在返回 null。
+  ///
+  /// 走 Content-Length（HEAD 没有 body）。取不到长度时退回「下回来量一次」，
+  /// 绝不能像以前那样拿空 body 的长度当大小——那会让调用方以为对象是 0 字节。
   Future<int?> headObject(String key) async {
     final response = await _send('HEAD', key);
     if (response.status == 404) return null;
     if (response.status >= 400) {
       throw S3Exception('探测对象失败', statusCode: response.status);
     }
-    return response.bytes.isEmpty ? null : response.bytes.length;
+    final raw = response.headers['content-length'];
+    final parsed = raw == null ? null : int.tryParse(raw);
+    if (parsed != null) return parsed;
+    final body = await getObject(key);
+    return body?.length;
   }
+
+  /// 对象是否存在。比 [getObject] 便宜：不下载内容。
+  Future<bool> exists(String key) async => await headObject(key) != null;
 
   /// 上传；[ifAbsent] 为真时带 If-None-Match: *，用于抢 seq 的互斥写入。
   ///
@@ -288,7 +308,7 @@ class S3Client {
   }
 
   S3Exception _fail(
-    ({int status, Uint8List bytes}) response,
+    ({int status, Uint8List bytes, Map<String, String> headers}) response,
     String message,
   ) {
     var detail = '';

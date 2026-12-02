@@ -30,6 +30,13 @@ const int kMaxBytesPerBatch = 512 * 1024;
 /// 只是需要用户点一下。留 2000 段大概相当于几个月的日常使用量。
 const int kKeepJournals = 2000;
 
+/// 抢占 seq 撞车时的最大重试次数。
+///
+/// 两台设备在同一次同步里高频互相抢号才可能连续撞，正常最多一两次；
+/// 没有上限会变成活锁，所以撞满就放弃这一轮（数据仍在本地变更日志里，
+/// 两分钟后的定时同步会再来）。
+const int kMaxSeqAttempts = 8;
+
 /// 同步引擎。
 ///
 /// 设计目标（按优先级）：
@@ -46,7 +53,31 @@ class SyncService extends ChangeNotifier {
   SyncState _state = const SyncState();
   SyncState get state => _state;
 
-  bool _running = false;
+  /// 当前正在跑的流程（同步 / 仅保留本机 / 合并 / 从云端恢复）占用的锁。
+  ///
+  /// 用一个**带名字**的锁而不是布尔量：这几件事互相排斥，但「仅保留云端」
+  /// 本身就要调用「从云端恢复」——后者不能把自己挡在门外。拿不到锁时界面
+  /// 要给出「正在同步中」的明确提示，而不是静默什么都不做。
+  ///
+  /// 之前的布尔量还有个洞：连点两次「合并」能同时开出两个 S3Client，
+  /// 两条流程交错写指针与水位，epoch 与 seq 都可能被写成两边都不认的样子。
+  String? _lockOwner;
+  int _lockSeq = 0;
+
+  String? _acquire([String? owner]) {
+    if (_lockOwner != null) return null;
+    final token = owner ?? "op-${_lockSeq++}";
+    _lockOwner = token;
+    return token;
+  }
+
+  void _release(String token) {
+    if (_lockOwner == token) _lockOwner = null;
+  }
+
+  /// 是否有流程正在占用同步（界面据此禁用动作按钮）。
+  bool get busy => _lockOwner != null;
+
   Timer? _debounce;
   Timer? _periodic;
   SyncConfig? _cachedConfig;
@@ -87,7 +118,11 @@ class SyncService extends ChangeNotifier {
   // ---- 生命周期 ----
 
   /// 启动时调用一次（首帧之后，**不进启动关键路径**）。
-  Future<void> init() async {
+  ///
+  /// [runInitialSync] 为 false 时不在这里立刻等一次同步：设置页「保存并开启」
+  /// 用它——那里要等的是「已经排上队」而不是「首同步的几万条传完」，
+  /// 否则点完按钮界面会僵住一分多钟（进度条还画不出来，因为 await 堵在同一帧）。
+  Future<void> init({bool runInitialSync = true}) async {
     _cachedConfig = await SyncConfigStore.instance.load();
     final enabled = await SyncConfigStore.instance.isEnabled();
     _setEnabled(enabled);
@@ -96,6 +131,12 @@ class SyncService extends ChangeNotifier {
     if (!enabled || _cachedConfig == null) {
       _emit(const SyncState());
       return;
+    }
+    // 自愈：同步开着但捕获关着（见 syncNow 里的同类说明）。这里更早一步，
+    // 因为启动时这一次最容易被用户当成「同步正常」而长期无人发现。
+    if (!await DatabaseHelper.instance.isSyncCaptureEnabled()) {
+      debugPrint('同步：启动时发现变更捕获被关着，自动恢复');
+      await DatabaseHelper.instance.setSyncCaptureEnabled(true);
     }
     _emit(
       _state.copyWith(
@@ -112,6 +153,7 @@ class SyncService extends ChangeNotifier {
     );
     _periodic?.cancel();
     _periodic = Timer.periodic(pollInterval, (_) => unawaited(syncNow()));
+    if (!runInitialSync) return;
     // 首帧之后等一下再跑：别和启动时的数据库初始化抢同一段时间。
     await Future<void>.delayed(const Duration(seconds: 5));
     await syncNow();
@@ -222,15 +264,35 @@ class SyncService extends ChangeNotifier {
 
   /// 立即同步一次（界面按钮 / 定时器 / 写后防抖都走这里）。
   Future<void> syncNow() async {
-    if (_running) return;
     final config = await _config();
     final enabled = await SyncConfigStore.instance.isEnabled();
     _setEnabled(enabled);
     if (!enabled || config == null || !config.isComplete) {
-      _emit(const SyncState());
+      // 已经是 disabled 就不必再 notify：syncNow 会被定时器每 2 分钟叫一次，
+      // 每次都发一遍通知会让监听者无谓重建。
+      if (_state.phase != SyncPhase.disabled || _state.progress != null) {
+        _emit(const SyncState());
+      }
       return;
     }
-    _running = true;
+    // 有别的流程（用户点了「合并」/「从云端恢复」）正在跑：绝不并发推进。
+    // 但也不能静默返回——用户点了「立即同步」却什么都没发生是更难理解的。
+    final token = _acquire();
+    if (token == null) {
+      debugPrint('同步：已有流程在进行，本次跳过');
+      return;
+    }
+    // 自愈：同步是开的、变更捕获却是关的。
+    //
+    // 正常情况下这两者总是一起变（enable / disable），但进程在「回放远端
+    // 事件前关掉捕获」那一刻被强杀，就会留下这个组合：界面显示同步正常，
+    // 实际以后每一次记分都不再被记账、永远传不出去，**没有任何报错**。
+    // 这是那种半年后才发现「另一台机器少了一学期的记录」的问题，
+    // 所以每次同步前顺手校正一次（一次 settings 读 + 必要时一次写，代价可忽略）。
+    if (!await DatabaseHelper.instance.isSyncCaptureEnabled()) {
+      debugPrint('同步：变更捕获被关着但同步是开的，自动恢复');
+      await DatabaseHelper.instance.setSyncCaptureEnabled(true);
+    }
     // 第一拍就给出一条「在做什么」：用户点完按钮立刻看到进度条动起来，
     // 而不是先愣几秒（读配置 / 取指针也是一次网络往返）。
     _emit(
@@ -255,6 +317,16 @@ class SyncService extends ChangeNotifier {
         SyncRepository.kLastSyncAt,
         DateTime.now().millisecondsSinceEpoch,
       );
+      // **拉取可能停在 needsAttention**（首次接入三选一 / 云端被换过 /
+      // 落后太多需要恢复）。这时候绝不能把状态改回 idle：
+      // 以前这里无条件发 idle + decision.none，等于把「需要你选择」这件事
+      // 整个抹掉——界面不再出现那三个按钮，用户看到「刚刚同步」，
+      // 而数据实际上一条都没动，且永远不会再动。这是最糟的一类失败：
+      // 不报错、不提示，只是"看着成功了"。
+      if (_state.phase == SyncPhase.needsAttention) {
+        _emit(_state.copyWith(clearProgress: true));
+        return;
+      }
       _emit(
         _state.copyWith(
           phase: SyncPhase.idle,
@@ -288,7 +360,7 @@ class SyncService extends ChangeNotifier {
       );
       debugPrint('同步失败：$error');
     } finally {
-      _running = false;
+      _release(token);
     }
   }
 
@@ -348,6 +420,7 @@ class SyncService extends ChangeNotifier {
     // 字段（空串），本机也还什么都没记过，此时应当照常同步，并在下面把
     // 云端世代认下来。
     if (!ignoreEpoch &&
+        localEpoch.isNotEmpty &&
         remoteEpoch.isNotEmpty &&
         localEpoch != remoteEpoch) {
       _emit(
@@ -447,7 +520,12 @@ class SyncService extends ChangeNotifier {
       await SyncRepository.instance.writeInt(SyncRepository.kPulledSeq, seq);
       if (applied > 0) {
         // 让界面把列表重读一遍，否则用户要切页才能看到别的机器记的分数。
-        onRemoteDataApplied?.call();
+        //
+        // 但**不能每段都重载一次**：落后 50 段就是 50 次「全班列表 + 统计 +
+        // 评分项」全量重载，每段之间只隔一次 HTTP，等于把刚重载完的结果立刻
+        // 丢掉再重载一遍。这里改成节流：最后一段必定重载一次，中间最多每
+        // [kReloadThrottle] 补一次，用户仍然能看见数据在长。
+        _scheduleRemoteReload();
       }
       handled++;
       // 应用完一段就推一格：让用户看到「入库也在动」，而不是只有下载在动。
@@ -457,6 +535,46 @@ class SyncService extends ChangeNotifier {
         total: totalBatches,
       );
     }
+    // 节流挂着的最后一次重载在这里补上：不然最后一段的数据要等用户切页。
+    _flushRemoteReload();
+  }
+
+  static const Duration kRemoteReloadThrottle = Duration(seconds: 2);
+
+  DateTime? _lastRemoteReloadAt;
+  bool _remoteReloadPending = false;
+
+  /// 拉取落库后的界面重载（节流 + 尾调用）。
+  ///
+  /// 节流期间的请求会被记下来，由定时器在节流窗口结束时补一次；同步结束
+  /// 时 [_flushRemoteReload] 再兜一次，保证最后落库的那一批一定让界面看到。
+  void _scheduleRemoteReload() {
+    final callback = onRemoteDataApplied;
+    if (callback == null) return;
+    final now = DateTime.now();
+    final last = _lastRemoteReloadAt;
+    if (last == null || now.difference(last) >= kRemoteReloadThrottle) {
+      _lastRemoteReloadAt = now;
+      _remoteReloadPending = false;
+      callback();
+      return;
+    }
+    if (_remoteReloadPending) return;
+    _remoteReloadPending = true;
+    Timer(kRemoteReloadThrottle, () {
+      if (!_remoteReloadPending) return;
+      _remoteReloadPending = false;
+      _lastRemoteReloadAt = DateTime.now();
+      onRemoteDataApplied?.call();
+    });
+  }
+
+  /// 同步收尾：把节流里挂着的最后一次重载补上。
+  void _flushRemoteReload() {
+    if (!_remoteReloadPending) return;
+    _remoteReloadPending = false;
+    _lastRemoteReloadAt = DateTime.now();
+    onRemoteDataApplied?.call();
   }
 
   /// 云端现状摘要：摆在决策按钮旁边，让用户不是「闭眼选一个」。
@@ -697,6 +815,18 @@ class SyncService extends ChangeNotifier {
     }
   }
 
+  /// 发布若干批事件。
+  ///
+  /// `@visibleForTesting`：seq 抢占重试这条分支只有在「云端已被别人写了一段」
+  /// 时才走到，用本地假 S3 就能完整验证——不必等到真机上两台机器同时开同步。
+  @visibleForTesting
+  Future<void> publishBatchesForTest(
+    S3Client client,
+    SyncPaths paths,
+    String device,
+    List<SyncEvent> events,
+  ) => _publishBatches(client, paths, device, events);
+
   Future<void> _publishBatches(
     S3Client client,
     SyncPaths paths,
@@ -710,6 +840,9 @@ class SyncService extends ChangeNotifier {
     if (chunks.isEmpty) return;
     var seq = await _nextSeq(client, paths);
     final firstSeq = seq;
+    // 计分口径只在第一批带：它跟着「这一轮第一次真正发出去的那批」走，
+    // 抢占重试改了 seq 也不能丢。
+    var settingsSent = false;
     for (var index = 0; index < chunks.length; index++) {
       _report(
         '正在上传第 ${index + 1}/${chunks.length} 批'
@@ -717,20 +850,36 @@ class SyncService extends ChangeNotifier {
         index,
         total: chunks.length,
       );
-      final batch = SyncBatch(
-        seq: seq,
-        sourceDevice: device,
-        originTime: DateTime.now().millisecondsSinceEpoch,
-        events: chunks[index],
-        appVersion: await _appVersion(),
-        dbVersion: 11,
-        // 第一批随身带上计分口径：两台机器的初始分 / 小组算法必须一致，
-        // 否则同一份记录会算出不同总分（用户会以为「同步把数据搞乱了」）。
-        settings: seq == firstSeq
-            ? await SyncRepository.instance.readSyncedSettings()
-            : const {},
-      );
-      await _writeBatch(client, paths, batch);
+      // seq 被别人抢了就换下一个再试。上限只是保险丝：正常最多撞一两次，
+      // 无限重试会在两个设备都在高频发布时变成活锁。
+      var written = false;
+      for (var attempt = 0; attempt < kMaxSeqAttempts; attempt++) {
+        final batch = SyncBatch(
+          seq: seq,
+          sourceDevice: device,
+          originTime: DateTime.now().millisecondsSinceEpoch,
+          events: chunks[index],
+          appVersion: await _appVersion(),
+          dbVersion: 11,
+          // 第一批随身带上计分口径：两台机器的初始分 / 小组算法必须一致，
+          // 否则同一份记录会算出不同总分（用户会以为「同步把数据搞乱了」）。
+          settings: settingsSent || seq != firstSeq
+              ? const {}
+              : await SyncRepository.instance.readSyncedSettings(),
+        );
+        written = await _writeBatch(client, paths, batch);
+        if (written) break;
+        debugPrint('同步：第 $seq 段已被其他设备占用，改用下一段重试');
+        seq = await _nextSeq(client, paths);
+      }
+      if (!written) {
+        // 连续撞满上限：不要谎报成功。抛出去让这一轮变成 error，
+        // 下一次（2 分钟后）会从当前水位重新开始，数据本来也还在本地日志里。
+        throw S3Exception(
+          '云端第 $seq 段连续被占用，本次上传已中止，稍后会自动重试',
+        );
+      }
+      settingsSent = true;
       await SyncRepository.instance.writeInt(SyncRepository.kPushedSeq, seq);
       seq++;
       _report(
@@ -755,7 +904,19 @@ class SyncService extends ChangeNotifier {
   ///
   /// 这个顺序是刻意的：崩在中间只会留下一个孤儿 .db，消费端看不到清单就
   /// 不会去读，绝不会出现「清单在、数据缺」的半应用状态。
-  Future<void> _writeBatch(
+  ///
+  /// **两个文件都必须用「不存在才写」**（If-None-Match: *）。以前是直接 PUT，
+  /// 后果很严重而且完全静默：
+  /// - 两台机器同时从同一个 seq 开始发（比如都在同一时刻开了同步），后写的
+  ///   那一方会把对方的数据对象整个覆盖掉；
+  /// - 云端指针还停在旧 seq，对方那一批从此再也读不到，**没有任何报错**，
+  ///   用户只会发现名单上少了几个人。
+  /// 现在撞车会返回 false，由 [_publishBatches] 换下一个 seq 重试，双方数据
+  /// 都在，只是各自多占一段编号。
+  ///
+  /// 返回 false = 这个 seq 被别人占了；data 已写入但清单未写时也会返回 false
+  /// （那个孤儿的 .db 没人读，下一轮用新 seq 覆盖不到它，无害）。
+  Future<bool> _writeBatch(
     S3Client client,
     SyncPaths paths,
     SyncBatch batch,
@@ -763,7 +924,14 @@ class SyncService extends ChangeNotifier {
     final payload = Uint8List.fromList(
       utf8.encode(jsonEncode(batch.toJson())),
     );
-    await client.putObject(paths.journalDataKey(batch.seq), payload);
+    // 先别抢：如果这个 seq 的清单已经存在，说明有人发布过，直接认输换号。
+    if (await client.exists(paths.journalKey(batch.seq))) return false;
+    final dataOk = await client.putObject(
+      paths.journalDataKey(batch.seq),
+      payload,
+      ifAbsent: true,
+    );
+    if (!dataOk) return false;
     final manifest = Uint8List.fromList(
       utf8.encode(
         jsonEncode({
@@ -775,7 +943,13 @@ class SyncService extends ChangeNotifier {
         }),
       ),
     );
-    await client.putObject(paths.journalKey(batch.seq), manifest);
+    // 清单是提交点，必须也是「不存在才写」：两个设备可能都成功写了 .db
+    // （不同 seq 的竞态窗口），只有清单的成功方算真正发布。
+    return client.putObject(
+      paths.journalKey(batch.seq),
+      manifest,
+      ifAbsent: true,
+    );
   }
 
   Future<void> _writePointer(
@@ -904,7 +1078,8 @@ class SyncService extends ChangeNotifier {
   Future<String?> keepLocal() async {
     final config = await _config();
     if (config == null) return '尚未配置同步';
-    _running = true;
+    final token = _acquire();
+    if (token == null) return '同步正在进行，请等这一轮结束再操作';
     final client = S3Client(config);
     final paths = SyncPaths(config);
     try {
@@ -984,7 +1159,7 @@ class SyncService extends ChangeNotifier {
       return '建立新世代失败：${_describe(error)}';
     } finally {
       client.close();
-      _running = false;
+      _release(token);
     }
   }
 
@@ -1008,7 +1183,8 @@ class SyncService extends ChangeNotifier {
   Future<String?> mergeRemote() async {
     final config = await _config();
     if (config == null) return '尚未配置同步';
-    _running = true;
+    final token = _acquire();
+    if (token == null) return '同步正在进行，请等这一轮结束再操作';
     final client = S3Client(config);
     final paths = SyncPaths(config);
     try {
@@ -1024,10 +1200,37 @@ class SyncService extends ChangeNotifier {
       // ignoreEpoch：用户已经明确选了「合并」，世代不同不再是拦路理由，
       // 这里反而要认下云端的世代（push 时原样带回去）。
       await _pull(client, paths, allowNewDevice: false, ignoreEpoch: true);
-      if (_state.phase != SyncPhase.needsAttention) {
-        await _push(client, paths);
+      if (_state.phase == SyncPhase.needsAttention) {
+        // 合并过程中又冒出需要用户决定的事（例如拉取途中发现云端换了世代）。
+        // 保持 needsAttention，让界面继续摆按钮，别把提示盖掉。
+        _emit(_state.copyWith(clearProgress: true));
+        return '需要你确认后才能继续合并，请看设置页的提示';
       }
-      notifyListeners();
+      await _push(client, paths);
+      // 合并跑完后必须收尾到 idle：以前这里只 notifyListeners()，
+      // 状态还停在 _push 里最后一条「已上传 N/N 批」的 syncing 上，
+      // 界面会一直显示「同步中…」，按钮永远是灰的。
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.idle,
+          message: '已合并两端数据',
+          lastSyncAt: DateTime.now(),
+          pendingCount: await SyncRepository.instance.pendingCount(),
+          skippedCount: SyncRepository.instance.lastSkippedEvents,
+          decision: SyncDecision.none,
+          clearError: true,
+          clearProgress: true,
+          lastAppliedSeq: await SyncRepository.instance.readInt(
+            SyncRepository.kPulledSeq,
+          ),
+          lastPublishedSeq: await SyncRepository.instance.readInt(
+            SyncRepository.kPushedSeq,
+          ),
+          remoteSeq: await SyncRepository.instance.readInt(
+            SyncRepository.kPushedSeq,
+          ),
+        ),
+      );
       return null;
     } catch (error) {
       _emit(
@@ -1040,7 +1243,7 @@ class SyncService extends ChangeNotifier {
       return '合并失败：${_describe(error)}';
     } finally {
       client.close();
-      _running = false;
+      _release(token);
     }
   }
 
@@ -1052,31 +1255,45 @@ class SyncService extends ChangeNotifier {
   Future<String?> adoptRemote() async {
     final config = await _config();
     if (config == null) return '尚未配置同步';
+    final token = _acquire();
+    if (token == null) return '同步正在进行，请等这一轮结束再操作';
     final client = S3Client(config);
     final paths = SyncPaths(config);
-    final pointer = await _readPointer(client, paths);
-    if (pointer == null) {
-      await syncNow();
-      return null;
-    }
+    try {
+      final pointer = await _readPointer(client, paths);
+      if (pointer == null) {
+        // 云端还是空的：没有可采纳的东西，走一次普通同步即可。
+        return null;
+      }
 
-    final applied = await SyncRepository.instance.readInt(
-      SyncRepository.kPulledSeq,
-    );
-    final shouldRestore =
-        pointer.snapshotKey != null && pointer.snapshotSeq > applied;
-    if (shouldRestore) {
-      final error = await restoreFromCloud(snapshotKey: pointer.snapshotKey);
-      if (error != null) return error;
-    } else {
-      // 没有可用快照：照常拉增量，但跳过「新设备」的拦截。
-      await _pullAndPush(
-        client,
-        paths,
-        allowNewDevice: false,
-        ignoreEpoch: true,
+      final applied = await SyncRepository.instance.readInt(
+        SyncRepository.kPulledSeq,
       );
+      final shouldRestore =
+          pointer.snapshotKey != null && pointer.snapshotSeq > applied;
+      if (shouldRestore) {
+        // 把锁令牌交给 restoreFromCloud，否则它会以为自己被别的流程挡住。
+        final error = await restoreFromCloud(
+          snapshotKey: pointer.snapshotKey,
+          heldLock: token,
+        );
+        if (error != null) return error;
+      } else {
+        // 没有可用快照：照常拉增量，但跳过「新设备」的拦截。
+        await _pullAndPush(
+          client,
+          paths,
+          allowNewDevice: false,
+          ignoreEpoch: true,
+        );
+      }
+    } catch (error) {
+      return '用云端数据开始失败：${_describe(error)}';
+    } finally {
+      client.close();
+      _release(token);
     }
+    // 锁必须**先放掉**再叫 syncNow：它自己也要拿这把锁。
     await syncNow();
     return null;
   }
@@ -1088,11 +1305,50 @@ class SyncService extends ChangeNotifier {
   Future<String?> restoreFromCloud({
     String? snapshotKey,
     bool archivePrevious = false,
+    String? heldLock,
   }) async {
     final config = await _config();
     if (config == null) return '尚未配置同步';
+    // heldLock：由 adoptRemote / keepRemote 这类「已经在锁里」的流程传入，
+    // 避免自己把自己挡在门外；独立调用时才自己抢锁。
+    final owned = heldLock == null;
+    final token = heldLock ?? _acquire();
+    if (token == null) return '同步正在进行，请等这一轮结束再操作';
     final client = S3Client(config);
-    final paths = SyncPaths(config);
+    String? result;
+    try {
+      result = await _restoreFromCloudInner(
+        client,
+        SyncPaths(config),
+        snapshotKey: snapshotKey,
+        archivePrevious: archivePrevious,
+      );
+      return result;
+    } finally {
+      client.close();
+      if (owned) _release(token);
+      // 无论成败都要把进度条收掉：失败路径以前只回一个字符串，
+      // 界面会永远停在「正在下载云端快照…」那一格。
+      if (_state.phase == SyncPhase.syncing) {
+        _emit(
+          _state.copyWith(
+            phase: result == null ? SyncPhase.idle : SyncPhase.error,
+            message: result == null ? '已用云端数据恢复' : _state.message,
+            lastError: result,
+            clearProgress: true,
+            lastSyncAt: result == null ? DateTime.now() : null,
+          ),
+        );
+      }
+    }
+  }
+
+  Future<String?> _restoreFromCloudInner(
+    S3Client client,
+    SyncPaths paths, {
+    String? snapshotKey,
+    bool archivePrevious = false,
+  }) async {
     final pointer = await _readPointer(client, paths);
     final key = snapshotKey ?? pointer?.snapshotKey;
     if (key == null) return '云端还没有可用的快照';
@@ -1112,8 +1368,24 @@ class SyncService extends ChangeNotifier {
       final manifestKey = '$base.json';
       final dbKey = '$base.db';
 
+      // 下载 + 校验这几十秒完全没有反馈的话，界面只会停在上一格上，
+      // 用户分不清「在下载」和「已经死了」。这里报一条不确定进度。
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.syncing,
+          message: '正在下载云端快照…',
+          progress: const SyncProgress(label: '正在下载云端快照…', done: 0, total: 0),
+          clearError: true,
+        ),
+      );
       final ok = await client.downloadTo(dbKey, File(target));
       if (!ok) return '云端快照不存在，可能已被清理';
+      _emit(
+        _state.copyWith(
+          message: '正在校验云端快照…',
+          progress: const SyncProgress(label: '正在校验云端快照…', done: 0, total: 0),
+        ),
+      );
 
       // 按清单核对 sha256：下载被截断 / 传错对象都在这一步发现，
       // 而不是等到「恢复成一个坏库」才暴露。
@@ -1132,6 +1404,18 @@ class SyncService extends ChangeNotifier {
 
       // restoreBackup 内部会：校验 integrity_check → 本地留档 → 关库替换 → 重开，
       // 失败自动回滚。这正是「不丢数据」要的顺序，不要在别处重写一遍。
+      // 这一段是本机纯 IO（整库复制 + integrity_check），没有任何网络活动，
+      // 同样是「看起来卡住」的高发点，必须单独报一条。
+      _emit(
+        _state.copyWith(
+          message: '正在替换本机数据库（会先留一份存档）…',
+          progress: const SyncProgress(
+            label: '正在替换本机数据库（会先留一份存档）…',
+            done: 0,
+            total: 0,
+          ),
+        ),
+      );
       final restored = await BackupService.instance.restoreBackup(
         target,
         archivePrevious: archivePrevious,
@@ -1149,6 +1433,8 @@ class SyncService extends ChangeNotifier {
         );
       }
       await DatabaseHelper.instance.reloadAll();
+      // 整库换了，界面上的列表还是旧库那份：不通知就等于要用户切页才刷新。
+      onRemoteDataApplied?.call();
       return null;
     } catch (error) {
       return '恢复失败：$error';

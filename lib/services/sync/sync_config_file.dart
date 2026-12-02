@@ -42,6 +42,18 @@ class SyncConfigFile {
   /// 口令最短长度：太短的口令配上 PBKDF2 也只是形式上的保护。
   static const int minPasswordLength = 6;
 
+  /// 迭代次数的上限。
+  ///
+  /// 迭代次数是**从文件里读**的（为了将来调高时老文件还能开）。这带来一个
+  /// 真实的拒绝服务面：文件里写 iterations: 100000000，导入时就会在后台
+  /// isolate 里跑上几个小时，软件看着像死了。正常文件不超过 12 万，
+  /// 给到 400 万（约 30 倍余量、单次仍在 10 秒内）已经足够宽松。
+  static const int maxIterations = 4000000;
+
+  /// 配置文件体积上限：一份配置（含密文）也就几 KB。
+  /// 超过这个量说明用户选错了文件，直接拒绝，不要先去 decode 一个 100MB 的东西。
+  static const int maxFileBytes = 1024 * 1024;
+
   /// 建议的文件名（导出对话框的默认值）。
   static String suggestedFileName([DateTime? now]) {
     final at = now ?? DateTime.now();
@@ -97,6 +109,9 @@ class SyncConfigFile {
     String content, {
     String? password,
   }) async {
+    if (content.length > maxFileBytes) {
+      throw const SyncConfigFileException('文件太大，这不像是同步配置文件');
+    }
     Object? raw;
     try {
       raw = jsonDecode(content);
@@ -125,6 +140,9 @@ class SyncConfigFile {
         throw const SyncConfigFileException('这个文件是加密的，需要输入口令');
       }
       final sealed = SealedConfig.fromJson(Map<String, Object?>.from(cipher));
+      if (sealed.iterations > maxIterations) {
+        throw const SyncConfigFileException('文件里的加密参数异常，已拒绝处理');
+      }
       try {
         plain = await compute(
           _openEntry,
@@ -181,6 +199,17 @@ class SyncConfigFile {
     final file = File(path);
     if (!await file.exists()) {
       throw const SyncConfigFileException('文件不存在或已被移动');
+    }
+    // 先看体积再读：误选了一个几百 MB 的文件时，readAsString 会先把内存吃满。
+    try {
+      final length = await file.length();
+      if (length > maxFileBytes) {
+        throw const SyncConfigFileException('文件太大，这不像是同步配置文件');
+      }
+    } on SyncConfigFileException {
+      rethrow;
+    } catch (error) {
+      throw const SyncConfigFileException('文件读取失败（可能没有权限）');
     }
     String content;
     try {
@@ -239,6 +268,11 @@ class SealedConfig {
     final nonce = json['nonce'];
     final data = json['data'];
     final iterations = json['iterations'];
+    // 密文长度也要有上限：base64 解一个几百 MB 的串同样是内存炸弹，
+    // 而一份真实配置的密文只有几百字节。
+    if (data is String && data.length > 1024 * 1024) {
+      throw const SyncConfigFileException('加密段异常膨胀，已拒绝处理');
+    }
     if (salt is! String || nonce is! String || data is! String) {
       throw const SyncConfigFileException('加密段字段缺失，文件可能已损坏');
     }

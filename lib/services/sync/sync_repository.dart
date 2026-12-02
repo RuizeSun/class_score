@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../../database/database_helper.dart';
+import 'sync_config_store.dart';
 import 'sync_models.dart';
 
 /// 一条待发布的事件（来自 sync_change_log，已按行折叠）。
@@ -138,23 +139,49 @@ class SyncRepository {
   /// 所以首同步发全量。这里只读不写，绝不会动业务数据。
   Future<List<SyncEvent>> buildSeedEvents() async {
     final db = await DatabaseHelper.instance.database;
+    // 一次性把「行号 → uid」全读进内存。
+    //
+    // 以前每一行都单独查一次 entityUidOf，一条 score_records 还要再为两个
+    // 外键各查一次——120 万行的库就是三十多万次串行查询，主 isolate 上
+    // 干等几十秒，而这段时间没有任何网络活动：用户看到的正是「首同步卡住」。
+    // uid 绑在 (表, 行号) 上、永不变更，所以整表读一次与逐行读结果完全一致。
+    final uidCache = <String, Map<int, String>>{};
+    for (final table in DatabaseHelper.syncTables) {
+      uidCache[table] = await _uidsOfTable(table);
+    }
     final events = <SyncEvent>[];
     for (final table in DatabaseHelper.syncTables) {
       final rows = await db.query(table, orderBy: 'id ASC');
+      final uids = uidCache[table]!;
       for (final row in rows) {
-        final uid = await DatabaseHelper.instance.entityUidOf(table, row['id']!);
+        final uid = uids[row['id']];
         if (uid == null) continue;
         events.add(
           SyncEvent(
             table: table,
             uid: uid,
             op: SyncOp.insert,
-            row: await encodeRow(table, row),
+            row: await encodeRow(table, row, uidCache: uidCache),
           ),
         );
       }
     }
     return events;
+  }
+
+  /// 一次查出某张表全部「行号 → uid」。
+  Future<Map<int, String>> _uidsOfTable(String table) async {
+    final db = await DatabaseHelper.instance.database;
+    final rows = await db.query(
+      'sync_entity_index',
+      columns: ['local_id', 'entity_uid'],
+      where: 'table_name = ?',
+      whereArgs: [table],
+    );
+    return {
+      for (final row in rows)
+        (row['local_id'] as int): row['entity_uid'] as String,
+    };
   }
 
   /// 读取需要跨机同步的计分口径设置。
@@ -171,34 +198,54 @@ class SyncRepository {
   /// 挂到别的组上（这类错误不会报错，只会悄悄弄乱数据）。
   Future<Map<String, Object?>> encodeRow(
     String table,
-    Map<String, Object?> row,
-  ) async {
+    Map<String, Object?> row, {
+    Map<String, Map<int, String>>? uidCache,
+  }) async {
     final out = Map<String, Object?>.from(row);
     switch (table) {
       case 'students':
-        out['group_uid'] = await _uidOf('groups', row['group_id']);
+        out['group_uid'] = await _uidOf('groups', row['group_id'], uidCache);
         out.remove('group_id');
       case 'score_records':
         final type = row['target_type'];
         out['target_uid'] = await _uidOf(
           type == 'group' ? 'groups' : 'students',
           row['target_id'],
+          uidCache,
         );
         out.remove('target_id');
-        out['score_item_uid'] = await _uidOf('score_items', row['score_item_id']);
+        out['score_item_uid'] = await _uidOf(
+          'score_items',
+          row['score_item_id'],
+          uidCache,
+        );
         out.remove('score_item_id');
       case 'score_record_logs':
-        out['record_uid'] = await _uidOf('score_records', row['record_id']);
+        out['record_uid'] = await _uidOf(
+          'score_records',
+          row['record_id'],
+          uidCache,
+        );
         out.remove('record_id');
       case 'score_record_archives':
-        out['record_uid'] = await _uidOf('score_records', row['record_id']);
+        out['record_uid'] = await _uidOf(
+          'score_records',
+          row['record_id'],
+          uidCache,
+        );
         out.remove('record_id');
     }
     return out;
   }
 
-  Future<String?> _uidOf(String table, Object? id) async {
+  Future<String?> _uidOf(
+    String table,
+    Object? id, [
+    Map<String, Map<int, String>>? uidCache,
+  ]) async {
     if (id is! int) return null;
+    final cached = uidCache?[table];
+    if (cached != null) return cached[id];
     return DatabaseHelper.instance.entityUidOf(table, id);
   }
 
@@ -217,7 +264,15 @@ class SyncRepository {
         ? device
         : batch.sourceDevice;
 
-    final wasCapturing = await DatabaseHelper.instance.isSyncCaptureEnabled();
+    // 记下「回放之前捕获是开的吗」，回放结束后要原样恢复。
+    //
+    // 这里必须同时看**同步是否开启**，而不只是捕获开关：捕获开关单独被关掉
+    // 之后如果进程崩了 / 被强杀，库里会留下 enabled='0'，而同步设置仍是开的
+    // ——之后所有的记分都不再被记账、也永远不会上传，界面上一切正常。
+    // 判据取「同步开启」或「捕获开启」，任一是开就恢复成开。
+    final syncEnabled = await SyncConfigStore.instance.isEnabled();
+    final wasCapturing =
+        syncEnabled || await DatabaseHelper.instance.isSyncCaptureEnabled();
     await DatabaseHelper.instance.setSyncCaptureEnabled(false);
     var applied = 0;
     var skipped = 0;
@@ -399,15 +454,41 @@ class SyncRepository {
     final localId = await _localIdFor(txn, event.table, event.uid);
 
     if (event.op == SyncOp.delete) {
-      if (localId != null) {
-        await txn.delete(event.table, where: 'id = ?', whereArgs: [localId]);
-        await txn.delete(
-          'sync_entity_index',
-          where: 'table_name = ? AND entity_uid = ?',
-          whereArgs: [event.table, event.uid],
+      if (localId == null) return false;
+      // 本地对这一行还有**未发布**的改动时，远端来的删除不能直接生效。
+      //
+      // 场景很日常：A 机改了某学生的名字还没传上去，B 机把这个人删了。
+      // 以前的实现直接 delete，本地刚改的内容连同这一行一起消失，而且
+      // 变更日志里那条记录之后只能变成一次「删除」发出去，用户永远不知道
+      // 自己刚改的东西去哪了。这里按更新冲突的同一套规则处理：保留本地、
+      // 留痕，让用户在「同步冲突」里看得见。
+      final localTime = await _pendingLocalWrite(txn, event.table, event.uid);
+      if (localTime != null) {
+        final existing = await txn.query(
+          event.table,
+          where: 'id = ?',
+          whereArgs: [localId],
+          limit: 1,
         );
+        await txn.insert('sync_conflict', {
+          'table_name': event.table,
+          'entity_uid': event.uid,
+          'local_payload': existing.isEmpty ? null : jsonEncode(existing.first),
+          'remote_payload': null,
+          'local_time': localTime,
+          'remote_time': originTime,
+          'created_at': DateTime.now().toIso8601String(),
+          'resolution': 'local_kept',
+        });
+        return false;
       }
-      return localId != null;
+      await txn.delete(event.table, where: 'id = ?', whereArgs: [localId]);
+      await txn.delete(
+        'sync_entity_index',
+        where: 'table_name = ? AND entity_uid = ?',
+        whereArgs: [event.table, event.uid],
+      );
+      return true;
     }
 
     final row = event.row;
@@ -415,6 +496,24 @@ class SyncRepository {
     final normalized = await _decodeRow(txn, event.table, row);
 
     if (localId == null) {
+      // 本地对这个 uid 有未发布的改动（最典型的是「本机刚删掉」）：不能再把它
+      // 插回来。以前会插——用户刚删掉的学生被对端一个旧改动「复活」，
+      // 而且 uid 会被重新绑到新行号上，本地那条删除日志随后就指向了别人。
+      // 这里一律让本地状态优先，并把这次远端事件留痕。
+      final pendingTime = await _pendingLocalWrite(txn, event.table, event.uid);
+      if (pendingTime != null) {
+        await txn.insert('sync_conflict', {
+          'table_name': event.table,
+          'entity_uid': event.uid,
+          'local_payload': null,
+          'remote_payload': jsonEncode(row),
+          'local_time': pendingTime,
+          'remote_time': originTime,
+          'created_at': DateTime.now().toIso8601String(),
+          'resolution': 'local_kept',
+        });
+        return false;
+      }
       // 远端新建：**必须**让 SQLite 自己分配本地行号。
       // 远端行号只在本库有意义（两台机器上 id=5 是完全不同的两个人），
       // 直接沿用会与学生表里已有的本地行撞主键，轻则插不进去、重则覆盖别人。

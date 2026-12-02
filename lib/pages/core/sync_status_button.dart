@@ -175,7 +175,11 @@ class _SyncStatusButtonState extends State<SyncStatusButton>
           child: InkWell(
             borderRadius: BorderRadius.circular(8),
             onTap: () {
-              if (_service.enabled) _service.syncNow();
+              // 点图标只负责「展开面板」，不顺手触发一次同步。
+              // 以前这里会连带发起同步：用户只是想看一眼状态，却在点开的
+              // 瞬间把一次几十秒的首同步顶上来了（校园网下尤其明显）。
+              // 要同步请用面板里的「立即同步」。
+              //
               setState(() {
                 if (_controller.isShowing) {
                   _controller.hide();

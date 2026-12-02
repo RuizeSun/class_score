@@ -223,6 +223,13 @@ void main() {
       final g = await addGroup('一班');
       final localId = await addStudent('待删', g);
       final uid = (await DatabaseHelper.instance.entityUidOf('students', localId))!;
+      // 真实流程里，对端能删掉这一行，说明本机**已经把它发布出去**了。
+      // 把日志结清再回放，否则命中的是「本地还有未发布改动」那条分支
+      // （那条分支故意保留本地，见下一个用例）。
+      await SyncRepository.instance.markPublished(
+        await SyncRepository.instance.maxLogId(),
+        1,
+      );
 
       await SyncRepository.instance.applyBatch(
         SyncBatch(
@@ -235,6 +242,70 @@ void main() {
 
       final db = await DatabaseHelper.instance.database;
       expect(await db.query('students', where: 'id = ?', whereArgs: [localId]), isEmpty);
+    });
+
+    test('本地还有未发布的改动时，远端的删除不能把这一行带走', () async {
+      // 回归用例：A 机刚改了某个学生的名字（还没传上去），B 机把这个人删了。
+      // 旧实现直接 delete → 本地刚才那次修改连同整行一起消失，而且本地的
+      // 变更日志随后会变成一条「删除」发出去，用户永远不知道自己改的东西
+      // 去哪了。现在要求：保留本地、留痕给用户看。
+      final g = await addGroup('一班');
+      final localId = await addStudent('待删', g);
+      final uid = (await DatabaseHelper.instance.entityUidOf('students', localId))!;
+      await DatabaseHelper.instance.updateStudent(localId, {'name': '刚改的名字'});
+
+      final applied = await SyncRepository.instance.applyBatch(
+        SyncBatch(
+          seq: 3,
+          sourceDevice: 'other',
+          originTime: 3,
+          events: [SyncEvent(table: 'students', uid: uid, op: SyncOp.delete)],
+        ),
+      );
+
+      final db = await DatabaseHelper.instance.database;
+      final rows = await db.query('students', where: 'id = ?', whereArgs: [localId]);
+      expect(rows, hasLength(1), reason: '本地有未发布改动时不能被远端删除带走');
+      expect(rows.first['name'], '刚改的名字');
+      expect(applied, 0);
+      expect(await SyncRepository.instance.conflictCount(), 1, reason: '必须留痕');
+    });
+
+    test('本机刚删掉的行，不会被对端的旧改动插回来', () async {
+      // 回归用例：A 机删除学生（改动未发布），B 机发来同一 uid 的旧 insert。
+      // 旧实现会把它插回来并把 uid 重新绑到新行号上，本地那条删除日志
+      // 之后指向的就是另一个人了。
+      final g = await addGroup('一班');
+      final localId = await addStudent('要删掉', g);
+      final uid = (await DatabaseHelper.instance.entityUidOf('students', localId))!;
+      await DatabaseHelper.instance.deleteStudent(localId);
+
+      await SyncRepository.instance.applyBatch(
+        SyncBatch(
+          seq: 5,
+          sourceDevice: 'other',
+          originTime: 5,
+          events: [
+            SyncEvent(
+              table: 'students',
+              uid: uid,
+              op: SyncOp.insert,
+              row: {
+                'id': 1,
+                'name': '要删掉',
+                'student_number': '99',
+                'group_uid': 'whatever',
+                'include_in_group_total': 1,
+              },
+            ),
+          ],
+        ),
+      );
+
+      final db = await DatabaseHelper.instance.database;
+      final rows = await db.query('students', where: 'name = ?', whereArgs: ['要删掉']);
+      expect(rows, isEmpty, reason: '本地删除不能被对端旧改动复活');
+      expect(await SyncRepository.instance.conflictCount(), greaterThan(0));
     });
 
     test('回放不产生回声（远端来的改动不会再被发出去）', () async {
