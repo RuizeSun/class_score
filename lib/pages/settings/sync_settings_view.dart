@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -29,6 +30,13 @@ import 'settings_common.dart';
 /// - 危险动作（用云端数据覆盖本机）单独隔开，并要求二次确认。
 class SyncSettingsView extends StatefulWidget {
   const SyncSettingsView({super.key});
+
+  /// 由设置页 Hub 接上：跳到「同步冲突」分项。
+  ///
+  /// 冲突的逐条处理单独做成一个分项（而不是塞在这一页里），是因为它可能
+  /// 有几十条、每条都要展开看差异；挤在配置页里会把日常只需要看一眼的
+  /// 状态与开关埋掉。
+  static void Function()? openConflicts;
 
   @override
   State<SyncSettingsView> createState() => _SyncSettingsViewState();
@@ -200,7 +208,13 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
         // 打开同步：先给现有数据补身份，再让引擎跑一次。
         await _prepareForSync();
         SyncService.instance.invalidateConfig();
-        await SyncService.instance.init();
+        // **不要 await 整次首同步**：几万条历史要几十秒到一分多钟，
+        // 等在这里等于让「保存并开启」这个按钮僵住那么久，而进度条
+        // 恰好在这段 await 里画不出来（界面根本没机会重建）。
+        // 这里只负责把引擎启动起来并排上第一次同步，进度由 SyncService
+        // 的状态推给界面。
+        unawaited(SyncService.instance.init(runInitialSync: false));
+        unawaited(SyncService.instance.syncNow());
       }
       if (!mounted) return;
       setState(() {
@@ -498,7 +512,9 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
       if (value) {
         await _prepareForSync();
         SyncService.instance.invalidateConfig();
-        await SyncService.instance.init();
+        // 同 _save：不 await 首同步，否则开关会在原地转很久。
+        unawaited(SyncService.instance.init(runInitialSync: false));
+        unawaited(SyncService.instance.syncNow());
       } else {
         await _pauseSync();
       }
@@ -630,6 +646,9 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
     }
   }
 
+
+  /// 跳到「同步冲突」分项（逐条处理在那一页，这里只是一个入口）。
+  void _openConflicts() => SyncSettingsView.openConflicts?.call();
 
   Future<void> _restoreFromCloud() async {
     final confirmed = await showDialog<bool>(
@@ -963,16 +982,28 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
         ],
 
         // ---- 第三块：冲突（只有真出现时才占位置）----
+        //
+        // 这里曾经只有一行「N 条记录保留了本机内容」。那是个只会涨的数字：
+        // 用户既看不到是哪几条，也没法确认自己到底失去了什么，更没法把它
+        // 处理掉。现在给一个真的入口——逐条看差在哪、逐条选保留哪一端。
         if (_conflictCount > 0) ...[
           const Divider(height: 32),
-          const SettingsSectionTitle(
+          SettingsSectionTitle(
             title: '同步冲突',
-            subtitle: '两边都改过同一行。默认保留本机内容，云端的也留了底。',
+            subtitle: '两端都改过同一条内容时，机器不能替你判断哪份是对的，'
+                '所以先保留本机并留在这里等你处理。',
           ),
           const SizedBox(height: 8),
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 8),
-            child: Text('$_conflictCount 条记录保留了本机内容'),
+          Row(
+            children: [
+              Text('$_conflictCount 条待处理'),
+              const SizedBox(width: 16),
+              GlassActionButton.icon(
+                onPressed: _busy ? null : _openConflicts,
+                icon: const Icon(Icons.rule, size: 16),
+                label: const Text('逐条查看并处理'),
+              ),
+            ],
           ),
         ],
       ],

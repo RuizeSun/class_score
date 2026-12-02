@@ -5,6 +5,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import '../../database/database_helper.dart';
 import 'sync_config_store.dart';
+import 'sync_conflict.dart';
 import 'sync_models.dart';
 
 /// 一条待发布的事件（来自 sync_change_log，已按行折叠）。
@@ -668,14 +669,287 @@ class SyncRepository {
     return (rows.first['c'] as int?) ?? 0;
   }
 
-  Future<List<Map<String, Object?>>> listConflicts({int limit = 100}) async {
+  /// 按表统计还有多少条没处理（界面分组用）。
+  Future<Map<String, int>> conflictCountByTable() async {
     final db = await DatabaseHelper.instance.database;
-    final rows = await db.query('sync_conflict', orderBy: 'id DESC', limit: limit);
-    return rows.map(Map<String, Object?>.from).toList();
+    final rows = await db.rawQuery(
+      'SELECT table_name, COUNT(*) AS c FROM sync_conflict GROUP BY table_name',
+    );
+    return {
+      for (final row in rows)
+        (row['table_name'] as String): (row['c'] as int?) ?? 0,
+    };
   }
 
+  Future<List<SyncConflictEntry>> listConflicts({int limit = 200}) async {
+    final db = await DatabaseHelper.instance.database;
+    final rows = await db.query(
+      'sync_conflict',
+      orderBy: 'id DESC',
+      limit: limit,
+    );
+    return [
+      for (final row in rows)
+        if (SyncConflictEntry.fromRow(Map<String, Object?>.from(row)) != null)
+          SyncConflictEntry.fromRow(Map<String, Object?>.from(row))!,
+    ];
+  }
+
+  /// 取一条冲突（处理单个条目时用，避免拿列表里的旧快照）。
+  Future<SyncConflictEntry?> getConflict(int id) async {
+    final db = await DatabaseHelper.instance.database;
+    final rows = await db.query(
+      'sync_conflict',
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return SyncConflictEntry.fromRow(Map<String, Object?>.from(rows.first));
+  }
+
+  /// 只丢弃留痕，**不动业务数据**（「这条我知道，别再提醒我」）。
+  Future<void> dismissConflict(int id) async {
+    final db = await DatabaseHelper.instance.database;
+    await db.delete('sync_conflict', where: 'id = ?', whereArgs: [id]);
+  }
+
+  /// 处理一条冲突：保留本机 / 采用云端 / 双向都留。
+  ///
+  /// 这是本类里**唯一会写业务表**的方法。三条路径的语义必须各自说清，
+  /// 尤其是「本地那条待发布的改动要不要留」——这件事弄反了会静默丢数据：
+  ///
+  /// - [ConflictResolution.keepLocal]：本地内容就是结论。**本地那条待发布的
+  ///   改动必须原样留着**，下一次发布会把它推到云端，于是全端都变成这份。
+  ///   只删掉这条留痕即可（这一步绝不动业务表、也不动变更日志）。
+  /// - [ConflictResolution.keepRemote]：云端那份成为结论。要把云端内容落下来
+  ///   （可能是一次删除），并且**结清本地那条待发布的改动**——不结清的话，
+  ///   下次发布会把用户刚刚放弃的本地内容再推上去，等于这个选择没做。
+  /// - [ConflictResolution.keepBoth]：云端留在原记录上，本地那份另起一条**新
+  ///   记录**（新 uid 由原 uid 派生，两端各点一次也只会得到同一条，幂等）。
+  ///   同时结清原 uid 的本地待发布改动，并为新记录补一条待发布日志，
+  ///   让它在下一轮同步里被推出去。
+  ///
+  /// 返回 null 表示成功，否则是可读的失败原因。
+  Future<String?> resolveConflict(
+    int conflictId,
+    ConflictResolution resolution,
+  ) async {
+    final entry = await getConflict(conflictId);
+    if (entry == null) return '这条冲突已经处理过了';
+    final db = await DatabaseHelper.instance.database;
+
+    /// 结清这一行在本地**未发布**的改动（用户在界面上已经做了取舍）。
+    Future<void> settleLocalChange(Transaction txn) async {
+      await txn.delete(
+        'sync_change_log',
+        where: 'table_name = ? AND entity_uid = ?',
+        whereArgs: [entry.table, entry.entityUid],
+      );
+    }
+
+    /// 为新记录登记一条待发布日志（捕获开关此刻是关的，得手动补）。
+    ///
+    /// 没有这一步，新记录只存在于本机：其余设备永远看不到它，
+    /// 而用户以为「两份都留」已经生效了。
+    ///
+    /// [device] 必须**在事务外**读好传进来：事务打开期间再向
+    /// DatabaseHelper 发查询会拿同一条连接，直接死锁（sqflite 的事务是
+    /// 独占连接，不是嵌套队列）。这一点同样适用于本方法里其它
+    /// `DatabaseHelper.instance.xxx` 调用。
+    Future<void> queuePublish(
+      Transaction txn,
+      String device,
+      String uid,
+      int localRowId,
+    ) async {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await txn.insert('sync_change_log', {
+        'source_device': device,
+        'origin_time': now,
+        'table_name': entry.table,
+        'row_id': localRowId,
+        'entity_uid': uid,
+        'op': SyncOp.insert,
+        'pending': 1,
+      });
+    }
+
+    Future<void> dropConflict(Transaction txn) async {
+      await txn.delete(
+        'sync_conflict',
+        where: 'id = ?',
+        whereArgs: [conflictId],
+      );
+    }
+
+    // 下面的事务里**不能再碰 DatabaseHelper**（同一条连接会死锁），
+    // 所以需要的值全在这里读好。
+    final device = await DatabaseHelper.instance.syncDeviceId();
+
+    // 业务写不能触发新的变更记账：处理冲突本身不是一次新的编辑，
+    // 否则刚处理完又会冒出一条「本机有未发布改动」。
+    final wasCapturing = await DatabaseHelper.instance.isSyncCaptureEnabled();
+    await DatabaseHelper.instance.setSyncCaptureEnabled(false);
+    try {
+      switch (resolution) {
+        case ConflictResolution.keepLocal:
+          // 只丢留痕。本地业务表与变更日志都不动：那条改动正是「本机内容」，
+          // 下次发布会把它推到云端。
+          await db.transaction(dropConflict);
+          return null;
+
+        case ConflictResolution.keepRemote:
+          return await db.transaction<String?>((txn) async {
+            final localId = await _localIdFor(
+              txn,
+              entry.table,
+              entry.entityUid,
+            );
+            final remote = entry.remoteRow;
+            if (remote == null) {
+              // 云端是一次删除 → 本地也删掉。
+              if (localId != null) {
+                await txn.delete(
+                  entry.table,
+                  where: 'id = ?',
+                  whereArgs: [localId],
+                );
+              }
+              await txn.delete(
+                'sync_entity_index',
+                where: 'table_name = ? AND entity_uid = ?',
+                whereArgs: [entry.table, entry.entityUid],
+              );
+            } else {
+              final normalized = await _decodeRow(txn, entry.table, remote);
+              if (localId == null) {
+                final remoteRowId = normalized.remove('id');
+                final newId = await txn.insert(entry.table, normalized);
+                await txn.insert('sync_entity_index', {
+                  'table_name': entry.table,
+                  'entity_uid': entry.entityUid,
+                  'local_id': newId,
+                  'origin_row_id': remoteRowId,
+                }, conflictAlgorithm: ConflictAlgorithm.replace);
+              } else {
+                normalized.remove('id');
+                await txn.update(
+                  entry.table,
+                  normalized,
+                  where: 'id = ?',
+                  whereArgs: [localId],
+                );
+              }
+            }
+            await settleLocalChange(txn);
+            await dropConflict(txn);
+            return null;
+          });
+
+        case ConflictResolution.keepBoth:
+          // 先判「有没有两份可留」，再谈怎么留。
+          //
+          // 顺序有讲究：像调休这一类「未能自动落库」的冲突，留痕里根本没有
+          // 本地那份（local_payload 是 null），如果先判 localRow 为空就会
+          // 报「本机这一条已经不存在了」——文不对题，用户看到只会更糊涂。
+          if (entry.table == 'schedule_adjustment') {
+            // 日期唯一，改期等于篡改语义，这两份没法并列存在。
+            return '「同一天有两份不同的调休安排」没法并列保留，'
+                '请在这两条里选一个';
+          }
+          return await db.transaction<String?>((txn) async {
+            final localRow = entry.localRow;
+            if (localRow == null) {
+              return '本机这一条已经不存在了，无法保留两份';
+            }
+            final localId = await _localIdFor(
+              txn,
+              entry.table,
+              entry.entityUid,
+            );
+
+            // ① 原记录归云端那份。
+            //
+            // 忘了这一步就是「两份都留」变成「一份都不动」：原记录还留着
+            // 本机内容，云端内容根本没落下来，用户以为两边都在。
+            final remote = entry.remoteRow;
+            if (remote == null) {
+              if (localId != null) {
+                await txn.delete(
+                  entry.table,
+                  where: 'id = ?',
+                  whereArgs: [localId],
+                );
+              }
+            } else if (localId != null) {
+              final normalized = await _decodeRow(txn, entry.table, remote)
+                ..remove('id');
+              await txn.update(
+                entry.table,
+                normalized,
+                where: 'id = ?',
+                whereArgs: [localId],
+              );
+            }
+
+            // ② 本机那份另起一条新记录。
+            //
+            // 外键在业务表里本来就是本地行号，插回同一张表直接沿用。
+            final copy = Map<String, Object?>.from(localRow)..remove('id');
+            // 学号全局唯一：直接复制必然撞索引。给后来的一条换一个当前可用的
+            // 号，语义不变（学生的身份是 uid，不是学号）。
+            if (entry.table == 'students') {
+              copy['student_number'] = await _nextFreeStudentNumber(txn);
+            }
+            final newRowId = await txn.insert(entry.table, copy);
+            final uid = _branchUid(entry.entityUid);
+            await txn.insert('sync_entity_index', {
+              'table_name': entry.table,
+              'entity_uid': uid,
+              'local_id': newRowId,
+            }, conflictAlgorithm: ConflictAlgorithm.replace);
+            // 原记录的本地改动到此为止（原记录已归云端那份）。
+            await settleLocalChange(txn);
+            // 新记录要能被推出去，否则只有本机看得到。
+            await queuePublish(txn, device, uid, newRowId);
+            await dropConflict(txn);
+            return null;
+          });
+      }
+    } catch (error) {
+      return '处理失败：$error';
+    } finally {
+      await DatabaseHelper.instance.setSyncCaptureEnabled(wasCapturing);
+    }
+  }
+
+  /// 「保留两份」时新建那一行用的 uid。
+  ///
+  /// 必须是**可推导**的而不是随机的：两台设备各自点一次「保留两份」时，
+  /// 如果用新随机 uid，同步一次就会互相插进来，变成四条。这里只由原 uid
+  /// 派生（**不带设备号**），两边算出的就是同一个 uid，后到的那个落到
+  /// 已经存在的行上，幂等。
+  ///
+  /// 末尾加一个分隔字符是为了不与真实 uid 撞：真实 uid 是
+  /// 「时间戳 + 序号 + 随机数」的 base36，不会出现这个标记。
+  static String _branchUid(String baseUid) => '$baseUid~copy';
+
+  /// 全部清空（批量丢弃留痕，不动业务数据）。
   Future<void> clearConflicts() async {
     final db = await DatabaseHelper.instance.database;
     await db.delete('sync_conflict');
   }
+}
+
+/// 用户对一条冲突的选择。
+enum ConflictResolution {
+  /// 保留本机这一份（云端那次改动放弃）。
+  keepLocal,
+
+  /// 采用云端这一份（本机那次改动放弃，可能是删除）。
+  keepRemote,
+
+  /// 两份都留：同一份内容另建一条新记录。
+  keepBoth,
 }

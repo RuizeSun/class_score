@@ -26,6 +26,7 @@ import 'providers/personalization_provider.dart';
 import 'providers/desktop_schedule_provider.dart';
 import 'pages/core/home_page.dart';
 import 'pages/core/pin_setup_page.dart';
+import 'pages/settings/sync_conflict_view.dart';
 import 'pages/settings/update_dialog.dart';
 import 'widgets/motion.dart';
 
@@ -342,13 +343,18 @@ class _AppEntryState extends State<AppEntry> with WindowListener {
 
     // 多端同步：放在淡入动画之后、且**不进启动关键路径**——
     // init() 里还有 5 秒延迟，失败也只影响同步状态，绝不影响启动。
-    SyncService.onRemoteDataApplied = () {
+    void reloadFromDatabase() {
       if (!mounted) return;
       unawaited(context.read<GroupProvider>().loadGroups());
       unawaited(context.read<StudentProvider>().loadStudents());
       unawaited(context.read<ScoreItemProvider>().loadItems());
       unawaited(context.read<ScoreProvider>().loadStatistics());
-    };
+    }
+
+    SyncService.onRemoteDataApplied = reloadFromDatabase;
+    // 设置页里处理完一条同步冲突同样改了业务表（采用云端 / 两份都留），
+    // 主页的列表必须跟着刷新，否则用户要切页才看得到结果。
+    SyncServiceReloadHook.onReload = reloadFromDatabase;
     // 先读一次「有没有配同步」——状态栏图标要不要出现就靠它；
     // 这是一次 settings 查询，不进启动关键路径。
     unawaited(SyncService.instance.primeStatus());

@@ -15,6 +15,7 @@ import 'period_management.dart';
 import 'personalization_view.dart';
 import 'scoring_rules_view.dart';
 import 'ai_provider_settings.dart';
+import 'sync_conflict_view.dart';
 import 'sync_settings_view.dart';
 import 'settings_common.dart';
 import '../../widgets/glass_buttons.dart';
@@ -42,6 +43,7 @@ enum SettingsSection {
   usbKey,
   aiProvider,
   sync,
+  syncConflicts,
   system,
 }
 
@@ -55,6 +57,13 @@ class _SettingsHubPageState extends State<SettingsHubPage>
   @override
   void initState() {
     super.initState();
+    // 同步页里的「逐条查看并处理」跳到这里；分项切换是这一页的内部状态，
+    // 所以跳转钩子必须由 Hub 提供，而不是让同步页去 push 一个整屏页
+    //（设置 Tab 内的二级页不能用 Navigator.push）。
+    SyncSettingsView.openConflicts = () {
+      if (!mounted) return;
+      setState(() => _current = SettingsSection.syncConflicts);
+    };
     WidgetsBinding.instance.addPostFrameCallback((_) {
       context.read<GroupProvider>().loadGroups();
       context.read<StudentProvider>().loadStudents();
@@ -165,6 +174,9 @@ class _SettingsHubPageState extends State<SettingsHubPage>
       case SettingsSection.sync:
       case SettingsSection.system:
         return true;
+      // 冲突页自己用 ListView 滚动（条目可能很多）。
+      case SettingsSection.syncConflicts:
+        return false;
       case SettingsSection.group:
       case SettingsSection.student:
       case SettingsSection.scoreItems:
@@ -201,6 +213,8 @@ class _SettingsHubPageState extends State<SettingsHubPage>
         return '配置用于花名册识别的视觉大模型接口（OpenAI 兼容协议）。';
       case SettingsSection.sync:
         return '用你自己的对象存储，在多台电脑之间同步班级数据。';
+      case SettingsSection.syncConflicts:
+        return '两端都改过同一条内容时先留在这里。逐条看清差在哪，再选保留哪一份。';
       case SettingsSection.system:
         return '密码解锁、数据备份导出与重置操作。';
     }
@@ -237,6 +251,8 @@ class _SettingsHubPageState extends State<SettingsHubPage>
         return const DesktopScheduleSettingsView();
       case SettingsSection.sync:
         return const SyncSettingsView();
+      case SettingsSection.syncConflicts:
+        return const SyncConflictView();
       case SettingsSection.period:
         return const PeriodManagementView();
       case SettingsSection.usbKey:
@@ -280,6 +296,8 @@ class _SettingsHubPageState extends State<SettingsHubPage>
         return '个性化';
       case SettingsSection.sync:
         return '多端同步';
+      case SettingsSection.syncConflicts:
+        return '同步冲突';
       case SettingsSection.system:
         return '系统设置';
     }
