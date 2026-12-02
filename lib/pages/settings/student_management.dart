@@ -454,11 +454,21 @@ class _StudentManagementViewState extends State<StudentManagementView> {
                                           alpha: 0.55,
                                         ),
                                         foregroundColor: Colors.white,
-                                        onPressed: () {
-                                          context
-                                              .read<StudentProvider>()
-                                              .deleteStudent(s['id'] as int);
+                                        onPressed: () async {
                                           Navigator.pop(ctx);
+                                          if (!mounted) return;
+                                          // deleteStudent 第一件事是强制备份
+                                          // （createBackup(force:true)，不节流），
+                                          // 大库上要几百毫秒到几秒。这里必须给遮罩，
+                                          // 否则对话框一消失就像是「点了没反应」。
+                                          // 批量删除那边一直有这层，单个删除曾漏掉。
+                                          await runBusy(
+                                            context,
+                                            () => context
+                                                .read<StudentProvider>()
+                                                .deleteStudent(s['id'] as int),
+                                            message: '正在备份并删除学生…',
+                                          );
                                         },
                                         child: const Text('删除'),
                                       ),

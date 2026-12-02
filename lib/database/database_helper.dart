@@ -1037,9 +1037,22 @@ class DatabaseHelper {
     return db.update('groups', map, where: 'id = ?', whereArgs: [id]);
   }
 
+  /// 删除小组：组内学生一并删除（及其评分记录归档）。
+  ///
+  /// 必须走 [deleteStudents] 的那条路，而不是直接 `DELETE FROM students`：
+  /// 后者会把组内学生的评分记录留成孤儿（`target_id` 指向不存在的学生），
+  /// 启用同步后这些孤儿会被当作正常数据上传到对端。
   Future<int> deleteGroup(int id) async {
     final db = await database;
-    await db.delete('students', where: 'group_id = ?', whereArgs: [id]);
+    final students = await db.query(
+      'students',
+      columns: ['id'],
+      where: 'group_id = ?',
+      whereArgs: [id],
+    );
+    if (students.isNotEmpty) {
+      await deleteStudents(students.map((r) => r['id'] as int).toList());
+    }
     return db.delete('groups', where: 'id = ?', whereArgs: [id]);
   }
 
@@ -1086,20 +1099,94 @@ class DatabaseHelper {
   }
 
   Future<int> deleteStudent(int id) async {
-    final db = await database;
-    return db.delete('students', where: 'id = ?', whereArgs: [id]);
+    return deleteStudents([id]);
   }
 
   /// 批量删除学生（一条语句删完，避免逐条往返）。
+  ///
+  /// **连同他们的评分记录一起处理**：以前这里只删 students 行，留下的
+  /// score_records 成了孤儿（`target_id` 指向不存在的学生）。单机时代它只是
+  /// 看不见的脏数据，**启用多端同步后会变成一条会被正常上传、被对端正常回放
+  /// 的数据**——而回放时外键要从 uid 翻回本地行号，翻不到会落 0，于是两端对
+  /// 同一条记录的理解都不一样（一边 target_id=3，一边 target_id=0）。
+  ///
+  /// 记录不是物理删除，而是先进回收站（score_record_archives，保留 7 天），
+  /// 与「删除评分记录」走同一套语义：删错了还能恢复，且学生删掉后
+  /// restoreArchivedRecord 会因为目标不存在而拒绝恢复，不会复活孤儿。
+  ///
+  /// 不打开 `PRAGMA foreign_keys` 来做级联：那会改变既有库**所有**删除路径的
+  /// 语义（含 import / 恢复备份），风险远大于收益。
   Future<int> deleteStudents(List<int> ids) async {
     if (ids.isEmpty) return 0;
     final db = await database;
     final placeholders = List.filled(ids.length, '?').join(', ');
-    return db.delete(
-      'students',
-      where: 'id IN ($placeholders)',
-      whereArgs: ids,
-    );
+    int deleted = 0;
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        'students',
+        where: 'id IN ($placeholders)',
+        whereArgs: ids,
+      );
+      if (rows.isNotEmpty) {
+        final studentIds = rows.map((r) => r['id'] as int).toList();
+        final recordPlaceholders = List.filled(studentIds.length, '?').join(', ');
+        final records = await txn.query(
+          'score_records',
+          where: "target_type = 'student' AND target_id IN ($recordPlaceholders)",
+          whereArgs: studentIds,
+        );
+        if (records.isNotEmpty) {
+          await _archiveRecordsInTransaction(
+            txn,
+            records,
+            DateTime.now().toIso8601String(),
+          );
+        }
+      }
+      deleted = await txn.delete(
+        'students',
+        where: 'id IN ($placeholders)',
+        whereArgs: ids,
+      );
+    });
+    return deleted;
+  }
+
+  /// 在**已有事务内**把若干条评分记录移入回收站（与 [archiveScoreRecords] 同语义）。
+  ///
+  /// 抽出来是因为级联删除学生时必须在同一个事务里完成「归档记录 + 删学生」，
+  /// 否则中途失败会留下「学生没了、记录还在」的中间态。
+  Future<void> _archiveRecordsInTransaction(
+    Transaction txn,
+    List<Map<String, Object?>> records,
+    String deletedAt,
+  ) async {
+    for (final r in records) {
+      final id = r['id'] as int;
+      await txn.insert('score_record_archives', {
+        'record_id': id,
+        'target_type': r['target_type'],
+        'target_id': r['target_id'],
+        'score': r['score'],
+        'reason': r['reason'],
+        'score_item_id': r['score_item_id'],
+        'custom_name': r['custom_name'],
+        'create_time': r['create_time'],
+        'period': r['period'],
+        'is_quick': r['is_quick'] ?? 0,
+        'deleted_at': deletedAt,
+      });
+      await txn.insert('score_record_logs', {
+        'record_id': id,
+        'action_type': 'delete',
+        'field': null,
+        'old_value': null,
+        'new_value': null,
+        'content': '所属学生已删除，记录移入回收站',
+        'log_time': deletedAt,
+      });
+      await txn.delete('score_records', where: 'id = ?', whereArgs: [id]);
+    }
   }
 
   // ---- Score Records ----

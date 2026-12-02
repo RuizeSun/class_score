@@ -60,3 +60,6 @@ app.*.map.json
 .flutter_tool_state
 # 本机 S3 同步探针配置（真实 AccessKey / SecretKey，绝不入库）
 sync_probe.json
+
+# 演示用的隔离实例（含临时数据库，勿入库）
+.tmp_demo/
