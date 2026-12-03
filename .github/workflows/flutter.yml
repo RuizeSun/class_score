@@ -46,11 +46,19 @@ jobs:
             - run: flutter build windows
 
             # ---------- 提取版本号 ----------
+            #
+            # **必须走 env 传值，不要直接插值 ${{ github.event.head_commit.message }}**：
+            # commit 正文里的双引号 / 反引号 / $ 会被拼进脚本被 shell 解释。
+            # 1.7.1 踩过：正文里有一对英文双引号，插值后 echo 的引号提前闭合，
+            # 这一步 SCRIPT_ERROR 失败，整个发版在「打 tag 之前」就断了
+            # （构建其实已成功，白跑一次）。
             - name: Extract version from commit message
               id: extract_version
               shell: bash
+              env:
+                  COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
               run: |
-                  VERSION=$(echo "${{ github.event.head_commit.message }}" | sed -n 's/^build:[[:space:]]*//p' | head -n1)
+                  VERSION=$(printf '%s\n' "$COMMIT_MESSAGE" | sed -n 's/^build:[[:space:]]*//p' | head -n1)
                   echo "VERSION=$VERSION" >> $GITHUB_ENV
                   echo "version=$VERSION" >> $GITHUB_OUTPUT
 
