@@ -8,6 +8,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 
 import 'backup_service.dart';
 import 'heavy_compute.dart';
+import 'trusted_roots.dart';
 
 /// 更新包 / 版本信息的来源站点。
 enum UpdateProvider {
@@ -262,11 +263,68 @@ class UpdateService {
   }
 
   /// 取回响应正文；非 200 与各类网络异常都转成带原因的 [UpdateCheckException]。
+  ///
+  /// 失败原因一律带上**具体域名**：一个数据源内部还有 api.github.com 与
+  /// github.com 两个不同主机，只说「GitHub 失败」没法判断是哪台被拦。
   Future<String> _get(String url, {String? accept}) async {
     final loader = textLoader;
     if (loader != null) return loader(Uri.parse(url));
 
-    final client = HttpClient()..connectionTimeout = requestTimeout;
+    final host = Uri.parse(url).host;
+    final attempt = await _attempt(url, accept: accept);
+    if (attempt.body != null) return attempt.body!;
+
+    // 证书校验失败时，用「系统根 + 内置 Mozilla 根」再试一次。
+    // Windows 10 一体机的系统根证书库常年不更新，缺 2023 年后新签发的根，
+    // 表现就是浏览器能开 Gitee / GitHub、程序却 HandshakeException。
+    Object error = attempt.error!;
+    String? certificate = attempt.certificate;
+    if (error is HandshakeException) {
+      final fallbackContext = await TrustedRoots.merged();
+      if (fallbackContext != null) {
+        final retry = await _attempt(
+          url,
+          accept: accept,
+          context: fallbackContext,
+        );
+        if (retry.body != null) {
+          debugPrint('检查更新：$host 用内置根证书握手成功（说明系统根证书库偏旧）');
+          return retry.body!;
+        }
+        if (retry.error is HandshakeException) {
+          // 两套信任库都失败：保留后一次（用内置根）的证书信息，
+          // 它才是「对方到底出示了什么」的准确答案。
+          certificate = retry.certificate ?? certificate;
+          error = retry.error!;
+        }
+      }
+    }
+
+    // 带上是哪台主机失败（api.github.com 与 github.com 是两台不同服务）；
+    // 证书问题时再附上服务器实际出示的证书，便于判断是不是被中间人替换。
+    final base = '$host：${_describe(error)}';
+    final extra = (error is HandshakeException && certificate != null)
+        ? '；服务器出示的证书：$certificate'
+        : '';
+    throw UpdateCheckException('$base$extra');
+  }
+
+  /// 单次请求：成功返回 body，失败把原始异常与「服务器出示的证书」一起带回。
+  Future<({String? body, Object? error, String? certificate})> _attempt(
+    String url, {
+    String? accept,
+    SecurityContext? context,
+  }) async {
+    final client = HttpClient(context: context)
+      ..connectionTimeout = requestTimeout;
+    // 握手失败时把服务器实际出示的证书留下来：BoringSSL 的报错只说「不受信任」，
+    // 真正要判断的是「谁签的、域名对不对」（校园网 / 安全软件替换证书的指纹）。
+    String? presented;
+    client.badCertificateCallback = (cert, certHost, port) {
+      presented = 'subject=${cert.subject}; issuer=${cert.issuer}; '
+          'valid=${cert.startValidity} ~ ${cert.endValidity}';
+      return false; // 仍然拒绝，只借这次回调抄下证书信息
+    };
     try {
       final request = await client.getUrl(Uri.parse(url)).timeout(requestTimeout);
       if (accept != null) {
@@ -279,7 +337,11 @@ class UpdateService {
           'HTTP ${response.statusCode}${_httpHint(response.statusCode)}',
         );
       }
-      return await response.transform(utf8.decoder).join().timeout(requestTimeout);
+      final body =
+          await response.transform(utf8.decoder).join().timeout(requestTimeout);
+      return (body: body, error: null, certificate: null);
+    } catch (error) {
+      return (body: null, error: error, certificate: presented);
     } finally {
       client.close(force: true);
     }
@@ -398,8 +460,56 @@ class UpdateService {
       return '网络连接失败（$detail）';
     }
     if (error is TimeoutException) return '请求超时';
-    if (error is HandshakeException) return 'TLS 握手失败（${error.message}）';
+    if (error is HandshakeException) return describeHandshake(error);
     return error.toString();
+  }
+
+  /// 把一次 TLS 握手失败翻译成「结论 + 出处」。
+  ///
+  /// 为什么不能只报 `error.message`：`HandshakeException.message` 永远是
+  /// 固定的一句话 `Handshake error in client`，真正的原因全在
+  /// `osError.message` 里（BoringSSL 的
+  /// `CERTIFICATE_VERIFY_FAILED: <reason>`）。以前把 message 抛给用户，于是
+  /// 教室一体机上只看到「TLS 握手失败（Handshake error in client）」——
+  /// 既分不清是「证书不受信任」「主机名不符」还是「系统时间不对」，也没法
+  /// 判断是不是校园网在做 HTTPS 拦截。这里按 BoringSSL 的原文分类给结论。
+  static String describeHandshake(HandshakeException error) {
+    final detail = (error.osError?.message ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
+    final raw = detail.isEmpty ? error.message : detail;
+
+    String reason;
+    if (detail.contains('self signed certificate in certificate chain')) {
+      // 链里出现自签证书：中间有人替换了证书（校园网/企业网关的 HTTPS 审计、
+      // 安全软件的「网页防护」），而它的根证书没进本机受信任根。
+      reason = '证书链里有一张自签证书——本机到服务器的连接被中间人替换了证书'
+          '（校园网/企业网关的 HTTPS 审计、杀毒软件的网页防护），'
+          '而签发它的根证书不在本机受信任根证书里';
+    } else if (detail.contains('self signed certificate')) {
+      reason = '服务器出示的是自签证书，本机不信任它';
+    } else if (detail.contains('Hostname mismatch') ||
+        detail.contains('host name mismatch')) {
+      reason = '证书域名与访问的域名不符（同样是被中间人替换证书的典型现象）';
+    } else if (detail.contains('certificate has expired') ||
+        detail.contains('expired')) {
+      reason = '证书已过期（若本机时间不对，也会表现成这条）';
+    } else if (detail.contains('not yet valid')) {
+      reason = '证书还没生效——通常是本机系统时间不对';
+    } else if (detail.contains('unable to get local issuer certificate') ||
+        detail.contains('unknown ca') ||
+        detail.contains('unable to get issuer certificate')) {
+      reason = '找不到签发者证书：本机缺少对应的根证书（系统根证书库过旧）';
+    } else if (detail.contains('CERTIFICATE_VERIFY_FAILED')) {
+      reason = '证书校验失败';
+    } else if (detail.contains('wrong version number') ||
+        detail.contains('unsupported protocol')) {
+      reason = '对端不是正常的 HTTPS（可能被网关改写），或协议的 SSL/TLS 版本被拦';
+    } else {
+      reason = '握手未能完成（可能是网关重置了 TLS 连接）';
+    }
+
+    final hint = '若浏览器能打开这些站点，说明是本机证书信任或系统时间的问题，'
+        '不是断网';
+    return 'TLS 证书校验失败：$reason（$hint）。原始信息：$raw';
   }
 
   /// 下载并解析 release.zip.sha256 附件，返回小写十六进制哈希；失败返回空串。
@@ -421,16 +531,13 @@ class UpdateService {
   }
 
   /// 不带业务异常的取文辅助（校验文件取不到就当没有，不影响主流程）。
+  ///
+  /// 复用 [_get]，因此同样享受「系统根握手失败 → 内置根重试」的兜底。
   static Future<String?> _getText(String url) async {
-    final client = HttpClient()..connectionTimeout = requestTimeout;
     try {
-      final request = await client.getUrl(Uri.parse(url)).timeout(requestTimeout);
-      request.headers.set(HttpHeaders.userAgentHeader, 'class_score-updater');
-      final response = await request.close().timeout(requestTimeout);
-      if (response.statusCode != HttpStatus.ok) return null;
-      return await response.transform(utf8.decoder).join().timeout(requestTimeout);
-    } finally {
-      client.close(force: true);
+      return await instance._get(url);
+    } catch (_) {
+      return null;
     }
   }
 
@@ -581,8 +688,49 @@ class UpdateService {
     }
     final tempDir = await Directory.systemTemp.createTemp('class_score_update');
     final savePath = p.join(tempDir.path, 'release.zip');
+    try {
+      return await _downloadTo(savePath, update, onProgress);
+    } on HandshakeException catch (error) {
+      // 附件域名（foruda.gitee.com / objects.githubusercontent.com）与清单域名
+      // 不同，同样可能只缺系统根证书；用「系统根 + 内置 Mozilla 根」再试一次。
+      final context = await TrustedRoots.merged();
+      if (context != null) {
+        try {
+          return await _downloadTo(
+            savePath,
+            update,
+            onProgress,
+            context: context,
+          );
+        } on HandshakeException catch (retryError) {
+          await _cleanupDir(tempDir);
+          throw Exception('下载失败：${describeHandshake(retryError)}');
+        }
+      }
+      await _cleanupDir(tempDir);
+      throw Exception('下载失败：${describeHandshake(error)}');
+    } catch (error) {
+      await _cleanupDir(tempDir);
+      rethrow;
+    }
+  }
+
+  static Future<void> _cleanupDir(Directory dir) async {
+    try {
+      await dir.delete(recursive: true);
+    } catch (_) {}
+  }
+
+  /// 真正的下载过程；[context] 为空表示沿用系统默认信任库。
+  static Future<File> _downloadTo(
+    String savePath,
+    UpdateCheckResult update,
+    void Function(int received, int? totalBytes)? onProgress, {
+    SecurityContext? context,
+  }) async {
+    final client = HttpClient(context: context)
+      ..connectionTimeout = const Duration(seconds: 15);
     var received = 0;
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
     try {
       final request = await client.getUrl(Uri.parse(update.downloadUrl));
       request.headers.set(HttpHeaders.userAgentHeader, 'class_score-updater');
@@ -611,16 +759,11 @@ class UpdateService {
         if (digest != update.expectedSha256) {
           throw Exception(
             '更新包校验失败（sha256 不匹配），已放弃安装。'
-            '预期：\${update.expectedSha256}，实际：\$digest',
+            '预期：${update.expectedSha256}，实际：$digest',
           );
         }
       }
       return File(savePath);
-    } catch (error) {
-      try {
-        await tempDir.delete(recursive: true);
-      } catch (_) {}
-      rethrow;
     } finally {
       client.close();
     }

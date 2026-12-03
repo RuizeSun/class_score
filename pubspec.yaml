@@ -1,7 +1,7 @@
 name: class_score
 description: "class_score"
 publish_to: "none"
-version: 1.7.0+26
+version: 1.7.1+27
 
 environment:
     sdk: ^3.11.5
@@ -38,3 +38,7 @@ dev_dependencies:
 
 flutter:
     uses-material-design: true
+    assets:
+        # Mozilla 可信根证书包：Windows 系统根证书库偏旧的机器（教室一体机）
+        # 握手失败时用它兜底，见 lib/services/trusted_roots.dart。
+        - assets/cacert.pem
