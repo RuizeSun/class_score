@@ -2,8 +2,8 @@
 
 ## 元信息
 
-- Flutter **fvm 3.47.9**（.fvmrc 与 CI 两处同步）；仅 Windows，其余平台目录是脚手架残留。版本 1.7.0 本地待发；1.6.4=338f3e2、1.6.3=5e60676（已发）。
-- last_verified：2026-12-03，检查更新 TLS 兜底 + 握手错误分类文案；test 377 过、analyze 零 error。
+- Flutter **fvm 3.47.9**（.fvmrc 与 CI 两处同步）；仅 Windows。**已发 1.7.1**（26b1f31）；1.7.0=3261df9、1.6.4=338f3e2。
+- last_verified：2026-12-03，1.7.1 发版核验通过（GitHub/Gitee 双通道 sha256 一致、内置 ca 已进包）。
 
 ## 一句话
 
