@@ -174,6 +174,7 @@ class SyncTables {
     },
     'score_record_logs': {
       'record_id': _Col('关联记录', ref: 'score_records'),
+      'record_uid': _Col('关联记录', ref: 'score_records'),
       'action_type': _Col('操作'),
       'field': _Col('字段'),
       'old_value': _Col('原值'),
@@ -183,11 +184,14 @@ class SyncTables {
     },
     'score_record_archives': {
       'record_id': _Col('关联记录', ref: 'score_records'),
+      'record_uid': _Col('关联记录', ref: 'score_records'),
       'target_type': _Col('评分对象'),
       'target_id': _Col('对象', refDynamic: true),
+      'target_uid': _Col('对象', refDynamic: true),
       'score': _Col('分值'),
       'reason': _Col('事由'),
       'score_item_id': _Col('评分项', ref: 'score_items'),
+      'score_item_uid': _Col('评分项', ref: 'score_items'),
       'custom_name': _Col('自定义名称'),
       'create_time': _Col('时间'),
       'period': _Col('周期'),
@@ -210,6 +214,11 @@ class SyncTables {
   static const List<String> _ignored = ['id'];
 
   /// 把一行渲染成「列中文名 → 可读文本」（不含主键）。
+  ///
+  /// 同一列可能同时以行号与 uid 两种形式出现在一行里（本地那份是 record_id，
+  /// 云端那份是 record_uid，v12 起还会把 uid 一起留在本行上）。它们的中文名
+  /// 相同、含义相同，所以按中文名合并，**不把同一条引用显示两遍**；行号与 uid
+  /// 翻到的是同一个人，文本必然一致。
   static Future<Map<String, String>> render(
     String table,
     Map<String, Object?> row,
@@ -219,6 +228,7 @@ class SyncTables {
       if (_ignored.contains(entry.key)) continue;
       final col = _columns[table]?[entry.key];
       final label = col?.label ?? entry.key;
+      if (out.containsKey(label)) continue;
       out[label] = await _renderValue(table, entry.key, entry.value, col, row);
     }
     return out;

@@ -69,7 +69,7 @@ class DatabaseHelper {
 
     initializeFfi();
     final options = OpenDatabaseOptions(
-      version: 11,
+      version: 12,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
     );
@@ -238,6 +238,7 @@ class DatabaseHelper {
     await _createV9Tables(db);
     await _createV10Tables(db);
     await _createV11Tables(db);
+    await _createV12Tables(db);
   }
 
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
@@ -281,6 +282,9 @@ class DatabaseHelper {
     }
     if (oldVersion < 11) {
       await _createV11Tables(db);
+    }
+    if (oldVersion < 12) {
+      await _createV12Tables(db);
     }
   }
 
@@ -449,6 +453,48 @@ class DatabaseHelper {
       await _createSyncTriggersFor(db, table);
     }
   }
+
+  /// v12：给「引用已删除行」的两张表加**持久化 uid 列**。
+  ///
+  /// 起因（2026-12-04 云端实测发现）：回收站记录与修改历史的外键，在发布时
+  /// 一律翻成 null。根因是**时序**——归档/写日志时引用的是 score_records 的
+  /// 行号，而删除触发器会立刻 DELETE FROM sync_entity_index 把这行的 uid
+  /// 销毁；等到真正发布（encodeRow）时再按行号去翻，映射早没了。
+  ///
+  /// 结论：uid 不能只在 sync_entity_index 里维护，引用方必须**在自己这一行上
+  /// 留一份**。否则任何「先删行、后发事件」的路径都会永久丢失引用。
+  ///
+  /// - record_uid：指向 score_records 的 uid（可能已删，故不建外键）。
+  /// - target_uid / score_item_uid：回收站记录指向学生/小组与评分项的 uid。
+  ///
+  /// **迁移只加列，绝不 UPDATE 任何既有行。** 这一点是实测出来的：v11 的
+  /// sync_* 触发器是「AFTER UPDATE + 总开关」，给 1366 行补值会一次性打出
+  /// 1370 条伪变更——用户什么都没做，云端却多出 1370 条「update」，对端
+  /// 回放时又会把这些行再改一遍。补值本身也没有收益：能补上的值，发布时
+  /// 的回退分支（按行号查 sync_entity_index）同样查得到；补不上的（被引用
+  /// 行已删）回退分支也查不到。
+  ///
+  /// **幂等**：ALTER TABLE 失败（列已存在）一律吞掉，重跑无副作用。
+  Future<void> _createV12Tables(Database db) async {
+    const added = <String, List<String>>{
+      'score_record_logs': ['record_uid'],
+      'score_record_archives': ['record_uid', 'target_uid', 'score_item_uid'],
+    };
+    for (final entry in added.entries) {
+      for (final column in entry.value) {
+        try {
+          await db.execute('ALTER TABLE ${entry.key} ADD COLUMN ${column} TEXT');
+        } catch (_) {
+          // 列已存在：重复升级 / 备份回滚后重跑都安全。
+        }
+      }
+    }
+  }
+
+  /// 仅供测试：重跑一次 v12 迁移，验证它幂等。
+  @visibleForTesting
+  Future<void> debugRunV12Migration() async =>
+      _createV12Tables(await database);
 
   /// 参与同步的业务表（全部以整数 id 为主键）。
   ///
@@ -1163,13 +1209,29 @@ class DatabaseHelper {
   ) async {
     for (final r in records) {
       final id = r['id'] as int;
+      // uid 必须在**删除 score_records 之前**取：删除触发器会立刻抹掉
+      // 这行在 sync_entity_index 里的映射，之后再按行号翻只会得到 null。
+      final recordUid = await _entityUidInTxn(txn, 'score_records', id);
+      final targetUid = await _entityUidInTxn(
+        txn,
+        r['target_type'] == 'group' ? 'groups' : 'students',
+        r['target_id'],
+      );
+      final itemUid = await _entityUidInTxn(
+        txn,
+        'score_items',
+        r['score_item_id'],
+      );
       await txn.insert('score_record_archives', {
         'record_id': id,
+        'record_uid': recordUid,
         'target_type': r['target_type'],
         'target_id': r['target_id'],
+        'target_uid': targetUid,
         'score': r['score'],
         'reason': r['reason'],
         'score_item_id': r['score_item_id'],
+        'score_item_uid': itemUid,
         'custom_name': r['custom_name'],
         'create_time': r['create_time'],
         'period': r['period'],
@@ -1178,6 +1240,7 @@ class DatabaseHelper {
       });
       await txn.insert('score_record_logs', {
         'record_id': id,
+        'record_uid': recordUid,
         'action_type': 'delete',
         'field': null,
         'old_value': null,
@@ -1187,6 +1250,27 @@ class DatabaseHelper {
       });
       await txn.delete('score_records', where: 'id = ?', whereArgs: [id]);
     }
+  }
+
+  /// 事务内取某行的 uid（[rowId] 不是整数时返回 null）。
+  ///
+  /// 事务内**不能**调 DatabaseHelper.instance.xxx：sqflite 的事务独占同一条
+  /// 连接，在事务里再发查询会直接死锁。
+  static Future<String?> _entityUidInTxn(
+    Transaction txn,
+    String table,
+    Object? rowId,
+  ) async {
+    if (rowId is! int) return null;
+    final rows = await txn.query(
+      'sync_entity_index',
+      columns: ['entity_uid'],
+      where: 'table_name = ? AND local_id = ?',
+      whereArgs: [table, rowId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['entity_uid'] as String?;
   }
 
   // ---- Score Records ----
@@ -1337,9 +1421,20 @@ class DatabaseHelper {
   }
 
   /// 写入一条修改记录历史。actionType: create/supplement/update/delete。
-  Future<int> insertScoreRecordLog(Map<String, dynamic> map) async {
+  ///
+  /// [recordUid] 由调用方传入：修改历史引用的是评分记录，**发布时那一刻
+  /// 记录可能已经被删掉**（uid 映射被删除触发器抹掉），届时再按 record_id
+  /// 去翻只会得到 null。所以 uid 要在写日志的当下就留一份在本行上。
+  Future<int> insertScoreRecordLog(
+    Map<String, dynamic> map, {
+    String? recordUid,
+  }) async {
     final db = await database;
-    return db.insert('score_record_logs', map);
+    final data = Map<String, dynamic>.from(map);
+    if (recordUid != null && recordUid.isNotEmpty) {
+      data['record_uid'] = recordUid;
+    }
+    return db.insert('score_record_logs', data);
   }
 
   /// 获取某条评分记录的修改历史（按时间倒序，最新在前）。
@@ -1384,13 +1479,29 @@ class DatabaseHelper {
         );
         if (rows.isEmpty) continue;
         final r = rows.first;
+        // uid 必须在**删除 score_records 之前**取：删除触发器会立刻抹掉
+        // 这行在 sync_entity_index 里的映射，之后再按行号翻只会得到 null。
+        final recordUid = await _entityUidInTxn(txn, 'score_records', id);
+        final targetUid = await _entityUidInTxn(
+          txn,
+          r['target_type'] == 'group' ? 'groups' : 'students',
+          r['target_id'],
+        );
+        final itemUid = await _entityUidInTxn(
+          txn,
+          'score_items',
+          r['score_item_id'],
+        );
         await txn.insert('score_record_archives', {
           'record_id': id,
+          'record_uid': recordUid,
           'target_type': r['target_type'],
           'target_id': r['target_id'],
+          'target_uid': targetUid,
           'score': r['score'],
           'reason': r['reason'],
           'score_item_id': r['score_item_id'],
+          'score_item_uid': itemUid,
           'custom_name': r['custom_name'],
           'create_time': r['create_time'],
           'period': r['period'],
@@ -1399,6 +1510,7 @@ class DatabaseHelper {
         });
         await txn.insert('score_record_logs', {
           'record_id': id,
+          'record_uid': recordUid,
           'action_type': 'delete',
           'field': null,
           'old_value': null,
@@ -1452,6 +1564,34 @@ class DatabaseHelper {
         targetExists = true;
       }
       if (!targetExists) return;
+
+      // 恢复时要把**原来的 uid 重新绑回这一行**，而不是让触发器另发一个新身份。
+      //
+      // 否则这条记录在两端会变成两个人：对端按旧 uid 删掉了自己那份，
+      // 本机恢复出来的却是新 uid，两边的「同一条记录」从此对不上；
+      // 而修改历史里留的 record_uid 还指着旧 uid，成了悬空引用。
+      //
+      // 触发器是 AFTER INSERT + WHERE NOT EXISTS，所以**必须先登记再插行**：
+      // 先登记后，触发器会发现身份已存在、不会再造新的。
+      final recordUid = a['record_uid'];
+      if (recordUid is String && recordUid.isNotEmpty) {
+        final taken = await txn.query(
+          'sync_entity_index',
+          columns: ['local_id'],
+          where: 'table_name = ? AND entity_uid = ?',
+          whereArgs: ['score_records', recordUid],
+          limit: 1,
+        );
+        // 已被别的行占用（极罕见：同一条记录被恢复过两次）就不再抢，
+        // 交给触发器发新身份——宁可身份变新，也不能覆盖别人的绑定。
+        if (taken.isEmpty) {
+          await txn.insert('sync_entity_index', {
+            'table_name': 'score_records',
+            'entity_uid': recordUid,
+            'local_id': a['record_id'],
+          }, conflictAlgorithm: ConflictAlgorithm.ignore);
+        }
+      }
 
       await txn.insert('score_records', {
         'id': a['record_id'],

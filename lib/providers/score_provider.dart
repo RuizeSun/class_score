@@ -443,6 +443,12 @@ class ScoreProvider extends ChangeNotifier {
   /// 记录一条“新增”历史。
   Future<void> _logRecordCreate(int id, Map<String, dynamic> map) async {
     final score = (map['score'] as num).toDouble();
+    // 记录此刻还在，uid 必须现在取：等发布时这行可能已被删除，
+    // 那时 sync_entity_index 里的映射已被触发器抹掉，再翻只能得到 null。
+    final recordUid = await DatabaseHelper.instance.entityUidOf(
+      'score_records',
+      id,
+    );
     await DatabaseHelper.instance.insertScoreRecordLog({
       'record_id': id,
       'action_type': 'create',
@@ -452,7 +458,7 @@ class ScoreProvider extends ChangeNotifier {
       'content': '新增评分记录（分值 ${_scoreLabel(score)}）',
       'log_time':
           (map['create_time'] as String?) ?? DateTime.now().toIso8601String(),
-    });
+    }, recordUid: recordUid);
   }
 
   /// 通用：更新单条评分记录字段，并在变更时写入修改历史。
@@ -522,6 +528,8 @@ class ScoreProvider extends ChangeNotifier {
       }
     }
 
+    // 改动前先取 uid：这条记录后续可能被删除，届时映射会被触发器抹掉。
+    final recordUid = await dbh.entityUidOf('score_records', id);
     await dbh.updateScoreRecordFields(id, values);
     if (changed.isEmpty) return;
     await dbh.insertScoreRecordLog({
@@ -532,7 +540,7 @@ class ScoreProvider extends ChangeNotifier {
       'new_value': extra?['new_value'],
       'content': changed.join('；'),
       'log_time': logTime,
-    });
+    }, recordUid: recordUid);
   }
 
   /// 编辑单条评分记录：可修改分值、变动原因以及评分项关联（预设或自定义）。

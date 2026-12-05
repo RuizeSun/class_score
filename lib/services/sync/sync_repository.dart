@@ -197,6 +197,10 @@ class SyncRepository {
   ///
   /// 外键一律翻译成对方的 uid：行号只在各自的库里成立，直接传会让对端把学生
   /// 挂到别的组上（这类错误不会报错，只会悄悄弄乱数据）。
+  ///
+  /// **优先用行上自带的持久化 uid 列**（v12 加的）：回收站记录与修改历史引用
+  /// 的行通常已经被删除，那时 sync_entity_index 里查不到映射，只有当初留在
+  /// 自己这一行上的 uid 还在。行上没有才回退查映射（兼容 v12 之前的老数据）。
   Future<Map<String, Object?>> encodeRow(
     String table,
     Map<String, Object?> row, {
@@ -205,34 +209,58 @@ class SyncRepository {
     final out = Map<String, Object?>.from(row);
     switch (table) {
       case 'students':
-        out['group_uid'] = await _uidOf('groups', row['group_id'], uidCache);
+        out['group_uid'] = await _uidOf(
+          'groups',
+          row['group_id'],
+          uidCache: uidCache,
+        );
         out.remove('group_id');
       case 'score_records':
         final type = row['target_type'];
         out['target_uid'] = await _uidOf(
           type == 'group' ? 'groups' : 'students',
           row['target_id'],
-          uidCache,
+          uidCache: uidCache,
         );
         out.remove('target_id');
         out['score_item_uid'] = await _uidOf(
           'score_items',
           row['score_item_id'],
-          uidCache,
+          uidCache: uidCache,
         );
         out.remove('score_item_id');
       case 'score_record_logs':
         out['record_uid'] = await _uidOf(
           'score_records',
           row['record_id'],
-          uidCache,
+          uidCache: uidCache,
+          carried: row['record_uid'],
         );
         out.remove('record_id');
       case 'score_record_archives':
+        // 回收站记录的 target_id 同样是**本机行号**，必须一起翻译。
+        // （2026-12-04 云端实测：以前只翻了 record_id，target_id 原样上传，
+        //  对端会把 A 的扣分挂到 B 名下，恢复时直接写回错误的学生。）
+        final type = row['target_type'];
+        out['target_uid'] = await _uidOf(
+          type == 'group' ? 'groups' : 'students',
+          row['target_id'],
+          uidCache: uidCache,
+          carried: row['target_uid'],
+        );
+        out.remove('target_id');
+        out['score_item_uid'] = await _uidOf(
+          'score_items',
+          row['score_item_id'],
+          uidCache: uidCache,
+          carried: row['score_item_uid'],
+        );
+        out.remove('score_item_id');
         out['record_uid'] = await _uidOf(
           'score_records',
           row['record_id'],
-          uidCache,
+          uidCache: uidCache,
+          carried: row['record_uid'],
         );
         out.remove('record_id');
     }
@@ -241,9 +269,12 @@ class SyncRepository {
 
   Future<String?> _uidOf(
     String table,
-    Object? id, [
+    Object? id, {
     Map<String, Map<int, String>>? uidCache,
-  ]) async {
+    Object? carried,
+  }) async {
+    // 行上已经留了 uid：被引用的行删没删都能翻出来。
+    if (carried is String && carried.isNotEmpty) return carried;
     if (id is! int) return null;
     final cached = uidCache?[table];
     if (cached != null) return cached[id];
@@ -619,17 +650,56 @@ class SyncRepository {
           out.remove('score_item_uid'),
         );
       case 'score_record_logs':
+        // 远端传来的 record_uid **原样留在本行上**：它指向的那条评分记录
+        // 在本机很可能已被删（修改历史本来就是给已删记录看的），映射查不到。
+        // 留一份在本行上，将来恢复记录时才能把身份接回去。
+        final logRecordUid = out['record_uid'];
         out['record_id'] = await _resolveAlias(
           txn,
           'score_records',
           out.remove('record_uid'),
         );
+        if (logRecordUid is String && logRecordUid.isNotEmpty) {
+          out['record_uid'] = logRecordUid;
+        } else {
+          out.remove('record_uid');
+        }
       case 'score_record_archives':
+        final type = row['target_type'];
+        final archiveTargetUid = out['target_uid'];
+        final archiveItemUid = out['score_item_uid'];
+        final archiveRecordUid = out['record_uid'];
+        out['target_id'] = await _resolveAlias(
+          txn,
+          type == 'group' ? 'groups' : 'students',
+          out.remove('target_uid'),
+        );
+        out['score_item_id'] = await _resolveAlias(
+          txn,
+          'score_items',
+          out.remove('score_item_uid'),
+        );
         out['record_id'] = await _resolveAlias(
           txn,
           'score_records',
           out.remove('record_uid'),
         );
+        // 同上：uid 留在本行上，被引用的行删了也还能接回去。
+        if (archiveTargetUid is String && archiveTargetUid.isNotEmpty) {
+          out['target_uid'] = archiveTargetUid;
+        } else {
+          out.remove('target_uid');
+        }
+        if (archiveItemUid is String && archiveItemUid.isNotEmpty) {
+          out['score_item_uid'] = archiveItemUid;
+        } else {
+          out.remove('score_item_uid');
+        }
+        if (archiveRecordUid is String && archiveRecordUid.isNotEmpty) {
+          out['record_uid'] = archiveRecordUid;
+        } else {
+          out.remove('record_uid');
+        }
     }
     // 远端行号只在对方库里成立，交回调用方单独记录（origin_row_id），
     // 绝不能留在要写进本地表的 values 里。

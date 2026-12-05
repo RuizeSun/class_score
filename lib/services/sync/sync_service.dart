@@ -860,7 +860,7 @@ class SyncService extends ChangeNotifier {
           originTime: DateTime.now().millisecondsSinceEpoch,
           events: chunks[index],
           appVersion: await _appVersion(),
-          dbVersion: 11,
+          dbVersion: 12,
           // 第一批随身带上计分口径：两台机器的初始分 / 小组算法必须一致，
           // 否则同一份记录会算出不同总分（用户会以为「同步把数据搞乱了」）。
           settings: settingsSent || seq != firstSeq
@@ -1021,7 +1021,7 @@ class SyncService extends ChangeNotifier {
         dbBytes: bytes.length,
         sha256: hash,
         appVersion: await _appVersion(),
-        dbVersion: 11,
+        dbVersion: 12,
       );
       await client.putObject(
         paths.snapshotKey(device, ulid),
