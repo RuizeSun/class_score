@@ -2,8 +2,8 @@
 
 ## 元信息
 
-- Flutter **fvm 3.47.9**（.fvmrc 与 CI 两处同步）；仅 Windows。**已发 1.7.1**（26b1f31）；1.7.0=3261df9、1.6.4=338f3e2。
-- last_verified：2026-12-05，设置页全量转液态玻璃（溢出菜单用 `GlassMenu`，下拉框按用户要求**回滚**为 `MenuAnchor` 承载 + 玻璃面板）、`flutter analyze lib test` 47 条（全 info/warning，0 error）、`flutter test` 400 条全绿（含新增 4 个守卫用例）。发版核验仍以 2026-12-03 的 1.7.1 为准（GitHub/Gitee 双通道 sha256 一致、内置 ca 已进包）。
+- Flutter **fvm 3.47.9**（.fvmrc 与 CI 两处同步）；仅 Windows。**已发 1.7.2**（本次）；1.7.1=26b1f31、1.7.0=3261df9、1.6.4=338f3e2。
+- last_verified：2026-12-06，**升级路径实测**（真实 v11 快照 / 真实 v10 备份 / 由真实数据反推的 v10 形态：三条路径既有表逐行比对一行不变、新列全 NULL、迁移幂等、失败整体回滚、只读库不换库；另用 Python sqlite3 独立复核一遍）、`flutter analyze lib test` 47 条（全 info/warning，0 error）、`flutter test` 412 条全绿。设置页全量液态玻璃（溢出菜单用 `GlassMenu`，下拉框按用户要求**回滚**为 `MenuAnchor` 承载 + 玻璃面板）。发版核验待本次 CI 完成后补记。
 
 ## 一句话
 
@@ -12,7 +12,7 @@ Flutter(Windows) 班级量化评分桌面应用：数据存本地 SQLite，PIN+U
 ## 目录地图
 
 - `lib/main.dart` 入口/Provider 注册/托盘浮窗/`_beginStartup`；`lib/pages/{core,dashboard,score,analysis,settings,student,desktop_bar}`；`lib/providers/` 7 个 ChangeNotifier；`lib/models/` 手写 toMap/fromMap；`database_helper.dart` 库版本 **12**，设置存 app_settings
-- `lib/services/` 窗口/托盘/天气/备份/导入/更新/heavy_compute/sync/trusted_roots；`lib/widgets/` glass_*；`windows/runner/` C++；`test/` 400 例
+- `lib/services/` 窗口/托盘/天气/备份/导入/更新/heavy_compute/sync/trusted_roots；`lib/widgets/` glass_*；`windows/runner/` C++；`test/` 412 例
 
 ## 核心链路
 
@@ -43,6 +43,7 @@ sqflite_common_ffi / fl_chart,csv,excel,file_picker / window_manager,desktop_mul
 
 - **Flutter 钉 3.47.9**：3.50.x 在课表浮窗必现 `0xc0000005`。
 - 库打不开**只对坏库自愈**（NOTADB 26 / CORRUPT 11 / malformed）：留档 `broken-*` → 试最近备份 → 兜底空库。**被占用/只读/无权限一律 rethrow，绝不改名换库**；替换前后删 -wal/-shm/-journal。启动不许停在转圈：`_beginStartup` 包 try/catch 落 `_StartupErrorPage`，新增 Provider 的 init 留这层。
+- **迁移加列失败必须抛错**：v12 给 `score_record_logs` / `score_record_archives` 加 uid 列，ALTER 的异常不能吞——吞了就会「版本升到 12、列却缺」，之后每条引用该列的 SQL 都报 no such column，升级「成功」了功能却是坏的。加列后逐列校验，缺列就抛 → sqflite 回滚整个 onUpgrade 事务 → 库停在旧版原样（只抛错，不改名不换库）。实测见 `test/upgrade_path_test.dart`。
 - `restoreBackup`：校验 → 留档 → 替换 → 失败回滚。`archivePrevious:true` 时旧库存成 `discarded-*` 且**不受 50 份上限清理**。`importFromJson` 整段一个事务；`app_settings.value` 一律 `toString()` 降级。
 ## 多端同步（S3 兼容）
 
