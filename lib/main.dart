@@ -119,6 +119,7 @@ class _AppBodyState extends State<AppBody> {
   @override
   Widget build(BuildContext context) {
     final personalization = context.watch<PersonalizationProvider>();
+    final scheme = ColorScheme.fromSeed(seedColor: personalization.seedColor);
 
     return GlassTheme(
       data: GlassThemeData(
@@ -129,15 +130,46 @@ class _AppBodyState extends State<AppBody> {
         title: '班级量化评分管理',
         debugShowCheckedModeBanner: false,
         theme: ThemeData(
-          colorScheme: ColorScheme.fromSeed(
-            seedColor: personalization.seedColor,
-          ),
+          colorScheme: scheme,
           useMaterial3: true,
+          tooltipTheme: _glassTooltipTheme(scheme),
         ),
         home: const AppEntry(),
       ),
     );
   }
+}
+
+/// 全站 Tooltip 的「液态玻璃」外观。
+///
+/// Material 的默认值是灰底 0.9 不透明 + 4px 小圆角（浅色主题用
+/// `Colors.grey[700]`、深色主题用白底），在玻璃界面里非常突兀——它既不是玻璃
+/// 也不像一个浮层，倒像贴在控件旁边的一小块塑料。这里统一换成：半透明白（深色
+/// 主题为半透明深灰）+ 10px 圆角 + 细边 + 一层极淡的投影，和 `GlassMenuItem`
+/// 的观感对齐。
+///
+/// 只改主题、不给任何 `Tooltip` 单独传参：全站几十处 `tooltip:`（含
+/// `GlassIconAction` 自带的 `Tooltip` 包壳）都走这一份。
+TooltipThemeData _glassTooltipTheme(ColorScheme scheme) {
+  final isDark = scheme.brightness == Brightness.dark;
+  return TooltipThemeData(
+    decoration: BoxDecoration(
+      color: isDark ? const Color(0xF21C1C1E) : const Color(0xF2FFFFFF),
+      borderRadius: BorderRadius.circular(10),
+      border: Border.all(
+        color: isDark ? const Color(0x1FFFFFFF) : const Color(0x14000000),
+      ),
+      boxShadow: const [
+        BoxShadow(color: Color(0x1A000000), blurRadius: 12, offset: Offset(0, 4)),
+      ],
+    ),
+    textStyle: TextStyle(
+      fontSize: 12,
+      fontWeight: FontWeight.w500,
+      color: isDark ? const Color(0xF2FFFFFF) : scheme.onSurface.withValues(alpha: 0.85),
+    ),
+    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+  );
 }
 
 class AppEntry extends StatefulWidget {

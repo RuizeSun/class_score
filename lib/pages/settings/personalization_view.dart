@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:provider/provider.dart';
 import '../../providers/personalization_provider.dart';
 import '../../widgets/glass_controls.dart';
 import 'settings_common.dart';
+import 'settings_glass.dart';
 
 /// 个性化设置分项（无卡片，可嵌入 SettingsHubPage）。
 class PersonalizationView extends StatelessWidget {
@@ -64,10 +66,8 @@ class PersonalizationView extends StatelessWidget {
         ),
 
         const SizedBox(height: SettingsLayout.sectionSpacing),
-        const Divider(height: 1),
 
         // ---- 玻璃质感档位 ----
-        const SizedBox(height: SettingsLayout.sectionSpacing),
         const SettingsSectionTitle(
           title: '界面质感',
           subtitle: '玻璃效果的渲染档位；如果启动时转圈时间过长或界面卡顿，可降到均衡 / 高性能',
@@ -76,12 +76,13 @@ class PersonalizationView extends StatelessWidget {
         // 这里把原因说清楚，免得老师以为是自己设错了。
         if (personalization.isLowSpecDevice) ...[
           const SizedBox(height: 8),
-          Container(
+          GlassContainer.card(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              color: Theme.of(context).colorScheme.tertiaryContainer,
-              borderRadius: BorderRadius.circular(8),
-            ),
+            surfaceStyle: GlassSurfaceStyle.solid,
+            shape: const LiquidRoundedSuperellipse(borderRadius: 14),
+            color: Theme.of(
+              context,
+            ).colorScheme.tertiary.withValues(alpha: 0.12),
             child: Row(
               children: [
                 Icon(
@@ -105,7 +106,7 @@ class PersonalizationView extends StatelessWidget {
           ),
         ],
         const SizedBox(height: 8),
-        Column(
+        SettingsGroupCard(
           children: [
             for (final quality
                 in PersonalizationProvider.availableGlassQualities)
@@ -118,12 +119,9 @@ class PersonalizationView extends StatelessWidget {
                 subtitle: Text(
                   PersonalizationProvider.glassQualityDescriptions[quality]!,
                 ),
-                contentPadding: EdgeInsets.zero,
               ),
           ],
         ),
-
-        const Divider(height: 1),
 
         // ---- 窗口行为开关 ----
         const SizedBox(height: SettingsLayout.sectionSpacing),
@@ -132,43 +130,47 @@ class PersonalizationView extends StatelessWidget {
           subtitle: '控制应用在锁定状态下的窗口操作行为',
         ),
         const SizedBox(height: 8),
-        GlassSwitchTile(
-          secondary: const Icon(Icons.minimize),
-          title: const Text('未解锁时允许最小化窗口'),
-          subtitle: const Text('开启后，即使应用处于锁定状态也可以最小化窗口'),
-          value: personalization.allowMinimizeWhenLocked,
-          onChanged: (value) =>
-              personalization.setAllowMinimizeWhenLocked(value),
-          contentPadding: EdgeInsets.zero,
-        ),
-        GlassSwitchTile(
-          secondary: const Icon(Icons.close),
-          title: const Text('未解锁时允许关闭窗口'),
-          subtitle: const Text('开启后，即使应用处于锁定状态也可以直接关闭窗口'),
-          value: personalization.allowCloseWhenLocked,
-          onChanged: (value) => personalization.setAllowCloseWhenLocked(value),
-          contentPadding: EdgeInsets.zero,
+        SettingsGroupCard(
+          children: [
+            GlassSwitchTile(
+              secondary: const Icon(Icons.minimize),
+              title: const Text('未解锁时允许最小化窗口'),
+              subtitle: const Text('开启后，即使应用处于锁定状态也可以最小化窗口'),
+              value: personalization.allowMinimizeWhenLocked,
+              onChanged: (value) =>
+                  personalization.setAllowMinimizeWhenLocked(value),
+            ),
+            GlassSwitchTile(
+              secondary: const Icon(Icons.close),
+              title: const Text('未解锁时允许关闭窗口'),
+              subtitle: const Text('开启后，即使应用处于锁定状态也可以直接关闭窗口'),
+              value: personalization.allowCloseWhenLocked,
+              onChanged: (value) =>
+                  personalization.setAllowCloseWhenLocked(value),
+            ),
+          ],
         ),
 
         // ---- 关闭行为 ----
-        const SizedBox(height: SettingsLayout.sectionSpacing),
-        const Divider(height: 1),
         const SizedBox(height: SettingsLayout.sectionSpacing),
         const SettingsSectionTitle(
           title: '关闭行为',
           subtitle: '点击窗口右上角的关闭按钮时，是收进系统托盘还是直接退出程序',
         ),
         const SizedBox(height: 8),
-        GlassSwitchTile(
-          secondary: const Icon(Icons.notifications_active_outlined),
-          title: const Text('关闭窗口时最小化到托盘'),
-          subtitle: const Text(
-            '开启后（默认）关闭只是把窗口收进托盘，程序继续在后台运行：'
-            '桌面课表与悬浮球保持显示，要彻底退出请点托盘图标的「退出程序」',
-          ),
-          value: personalization.closeToTray,
-          onChanged: (value) => personalization.setCloseToTray(value),
-          contentPadding: EdgeInsets.zero,
+        SettingsGroupCard(
+          children: [
+            GlassSwitchTile(
+              secondary: const Icon(Icons.notifications_active_outlined),
+              title: const Text('关闭窗口时最小化到托盘'),
+              subtitle: const Text(
+                '开启后（默认）关闭只是把窗口收进托盘，程序继续在后台运行：'
+                '桌面课表与悬浮球保持显示，要彻底退出请点托盘图标的「退出程序」',
+              ),
+              value: personalization.closeToTray,
+              onChanged: (value) => personalization.setCloseToTray(value),
+            ),
+          ],
         ),
       ],
     );

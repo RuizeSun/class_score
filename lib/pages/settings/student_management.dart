@@ -1,16 +1,17 @@
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:provider/provider.dart';
 import '../../models/student.dart';
 import '../../models/group.dart';
 import '../../providers/student_provider.dart';
 import '../../providers/group_provider.dart';
-import '../../providers/auth_provider.dart';
 import '../../widgets/glass_buttons.dart';
 import '../../widgets/glass_controls.dart';
 import '../../widgets/loading_state.dart';
 import '../../widgets/glass_inputs.dart';
 import '../../widgets/student_name_text.dart';
 import 'settings_common.dart';
+import 'settings_glass.dart';
 
 /// Show dialog to add or edit a student.
 void showStudentDialog(BuildContext context, {Student? student}) {
@@ -43,12 +44,16 @@ void showStudentDialog(BuildContext context, {Student? student}) {
   // 是否参与小组总分统计，默认开启
   bool includeInGroupTotal = student?.includeInGroupTotal ?? true;
 
-  showDialog(
+  StateSetter? setDialogState;
+
+  GlassDialog.show<void>(
     context: context,
-    builder: (ctx) => StatefulBuilder(
-      builder: (ctx, setDialogState) => AlertDialog(
-        title: Text(student == null ? '添加学生' : '编辑学生'),
-        content: Column(
+    title: student == null ? '添加学生' : '编辑学生',
+    barrierDismissible: true,
+    content: StatefulBuilder(
+      builder: (ctx, setLocalState) {
+        setDialogState = setLocalState;
+        return Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             GlassInput(
@@ -75,17 +80,16 @@ void showStudentDialog(BuildContext context, {Student? student}) {
                     ),
               ],
               onChanged: (v) {
-                setDialogState(() {
+                setDialogState?.call(() {
                   selectedGroupId = v;
                 });
               },
             ),
             const SizedBox(height: 8),
             GlassSwitchTile(
-              contentPadding: EdgeInsets.zero,
               value: includeInGroupTotal,
               onChanged: (v) {
-                setDialogState(() {
+                setDialogState?.call(() {
                   includeInGroupTotal = v;
                 });
               },
@@ -93,47 +97,45 @@ void showStudentDialog(BuildContext context, {Student? student}) {
               subtitle: const Text('关闭后该学生的分数不计入其小组总分'),
             ),
           ],
-        ),
-        actions: [
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          GlassActionButton(
-            variant: GlassActionVariant.prominent,
-            onPressed: () async {
-              final name = nameController.text.trim();
-              final studentNumber = studentNumberController.text.trim();
-              if (name.isNotEmpty) {
-                if (student == null) {
-                  await context.read<StudentProvider>().addStudent(
-                    name,
-                    studentNumber,
-                    selectedGroupId,
-                    includeInGroupTotal: includeInGroupTotal,
-                  );
-                  // 可能会自动创建"未分组"默认分组，因此这里刷新一次分组列表。
-                  await context.read<GroupProvider>().loadGroups();
-                } else {
-                  await context.read<StudentProvider>().updateStudent(
-                    student.id!,
-                    name,
-                    studentNumber,
-                    selectedGroupId,
-                    includeInGroupTotal: includeInGroupTotal,
-                  );
-                  await context.read<GroupProvider>().loadGroups();
-                }
-                if (ctx.mounted) {
-                  Navigator.pop(ctx);
-                }
-              }
-            },
-            child: const Text('确定'),
-          ),
-        ],
-      ),
+        );
+      },
     ),
+    actions: [
+      GlassDialogAction(
+        label: '取消',
+        onPressed: () => Navigator.of(context, rootNavigator: true).pop(),
+      ),
+      GlassDialogAction(
+        label: '确定',
+        isPrimary: true,
+        onPressed: () async {
+          final name = nameController.text.trim();
+          final studentNumber = studentNumberController.text.trim();
+          if (name.isEmpty) return;
+          if (student == null) {
+            await context.read<StudentProvider>().addStudent(
+              name,
+              studentNumber,
+              selectedGroupId,
+              includeInGroupTotal: includeInGroupTotal,
+            );
+            // 可能会自动创建"未分组"默认分组，因此这里刷新一次分组列表。
+            await context.read<GroupProvider>().loadGroups();
+          } else {
+            await context.read<StudentProvider>().updateStudent(
+              student.id!,
+              name,
+              studentNumber,
+              selectedGroupId,
+              includeInGroupTotal: includeInGroupTotal,
+            );
+            await context.read<GroupProvider>().loadGroups();
+          }
+          if (!context.mounted) return;
+          Navigator.of(context, rootNavigator: true).pop();
+        },
+      ),
+    ],
   );
 }
 
@@ -194,46 +196,30 @@ class _StudentManagementViewState extends State<StudentManagementView> {
     }
   }
 
-  void _batchDeleteStudents() {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('确认批量删除'),
-        content: Text('确定删除选中的 ${_selectedStudentIds.length} 名学生吗？'),
-        actions: [
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          GlassActionButton(
-            variant: GlassActionVariant.prominent,
-            tintColor: Colors.red.withValues(alpha: 0.55),
-            foregroundColor: Colors.white,
-            onPressed: () async {
-              Navigator.pop(ctx);
-              final provider = context.read<StudentProvider>();
-              if (!context.mounted) return;
-              // 一次备份 + 一条 SQL 删完 + 一次重载（逐条删会成倍放大开销）
-              final ids = _selectedStudentIds.toList();
-              await runBusy(
-                context,
-                () => provider.deleteStudents(ids),
-                message: '正在删除学生…',
-              );
-              if (context.mounted) {
-                _clearSelection();
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('已删除选中的学生'),
-                    backgroundColor: Colors.orange,
-                  ),
-                );
-              }
-            },
-            child: const Text('删除'),
-          ),
-        ],
-      ),
+  Future<void> _batchDeleteStudents() async {
+    final confirmed = await confirmSettings(
+      context,
+      title: '确认批量删除',
+      message: '确定删除选中的 ${_selectedStudentIds.length} 名学生吗？',
+      confirmLabel: '删除',
+      destructive: true,
+    );
+    if (!confirmed || !mounted) return;
+
+    final provider = context.read<StudentProvider>();
+    // 一次备份 + 一条 SQL 删完 + 一次重载（逐条删会成倍放大开销）
+    final ids = _selectedStudentIds.toList();
+    await runBusy(
+      context,
+      () => provider.deleteStudents(ids),
+      message: '正在删除学生…',
+    );
+    if (!mounted) return;
+    _clearSelection();
+    showSettingsMessage(
+      context,
+      message: '已删除选中的学生',
+      type: GlassToastType.warning,
     );
   }
 
@@ -296,40 +282,34 @@ class _StudentManagementViewState extends State<StudentManagementView> {
                 label: const Text('取消选择'),
               ),
             // Import students from CSV / Excel
-            GlassIconFrame(
-              size: 40,
-              child: PopupMenuButton<String>(
-                padding: EdgeInsets.zero,
+            // 导入菜单用 GlassMenu：Material 的 PopupMenuButton 自带的深色
+            // elevation 阴影与灰底 Tooltip 和整片玻璃对不上。
+            GlassMenu(
+              menuWidth: 200,
+              autoAdjustToScreen: true,
+              settings: overlayGlassSettings,
+              // Windows Impeller 下 GlassMenu/GlassPopover 默认走 BlendGroup，浮层内容
+              // 会整体不绘制（只剩一块空玻璃）；platformViewBackdrop 让它们退回
+              // BackdropFilter 路径，才能正常显示。
+              platformViewBackdrop: true,
+              triggerBuilder: (context, toggle) => GlassIconAction(
                 tooltip: '导入学生',
-                itemBuilder: (ctx) => [
-                  const PopupMenuItem(
-                    value: 'csv',
-                    child: Row(
-                      children: [
-                        Icon(Icons.file_download_outlined),
-                        SizedBox(width: 8),
-                        Text('从 CSV 导入'),
-                      ],
-                    ),
-                  ),
-                  const PopupMenuItem(
-                    value: 'excel',
-                    child: Row(
-                      children: [
-                        Icon(Icons.file_download_outlined),
-                        SizedBox(width: 8),
-                        Text('从 Excel 导入'),
-                      ],
-                    ),
-                  ),
-                ],
-                onSelected: (value) async {
-                  if (value == 'csv' || value == 'excel') {
-                    await StudentProvider.showImportDialog(context);
-                  }
-                },
-                child: const Icon(Icons.file_download),
+                icon: const Icon(Icons.file_download, size: 20),
+                size: 40,
+                onPressed: toggle,
               ),
+              items: [
+                GlassMenuItem(
+                  title: '从 CSV 导入',
+                  icon: const Icon(Icons.file_download_outlined),
+                  onTap: () => StudentProvider.showImportDialog(context),
+                ),
+                GlassMenuItem(
+                  title: '从 Excel 导入',
+                  icon: const Icon(Icons.grid_on_outlined),
+                  onTap: () => StudentProvider.showImportDialog(context),
+                ),
+              ],
             ),
             // Add student
             GlassActionButton.icon(
@@ -342,31 +322,45 @@ class _StudentManagementViewState extends State<StudentManagementView> {
         ),
         // Selection info bar
         if (_isSelectionMode)
-          Container(
-            color: Colors.blue.shade50,
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: Row(
-              children: [
-                Icon(Icons.check_circle, color: Colors.blue.shade700),
-                const SizedBox(width: 8),
-                Text(
-                  '已选择 ${_selectedStudentIds.length} 名学生',
-                  style: TextStyle(
-                    color: Colors.blue.shade700,
-                    fontWeight: FontWeight.bold,
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: GlassContainer.card(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              surfaceStyle: GlassSurfaceStyle.solid,
+              shape: const LiquidRoundedSuperellipse(borderRadius: 14),
+              color: Theme.of(
+                context,
+              ).colorScheme.primary.withValues(alpha: 0.10),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.check_circle,
+                    size: 18,
+                    color: Theme.of(context).colorScheme.primary,
                   ),
-                ),
-                const Spacer(),
-                GlassActionButton(
-                  onPressed: () => _selectAll(students),
-                  height: 32,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  fontSize: 13,
-                  child: _selectedStudentIds.length == students.length
-                      ? const Text('取消全选')
-                      : const Text('全选'),
-                ),
-              ],
+                  const SizedBox(width: 8),
+                  Text(
+                    '已选择 ${_selectedStudentIds.length} 名学生',
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.primary,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 14,
+                    ),
+                  ),
+                  const Spacer(),
+                  GlassOnSolid(
+                    child: GlassActionButton(
+                      onPressed: () => _selectAll(students),
+                      height: 32,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      fontSize: 13,
+                      child: _selectedStudentIds.length == students.length
+                          ? const Text('取消全选')
+                          : const Text('全选'),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         // Student list
@@ -377,113 +371,103 @@ class _StudentManagementViewState extends State<StudentManagementView> {
                   message: '暂无学生',
                   hint: '点击上方“添加学生”或从 CSV / Excel 导入名单',
                 )
-              : ListView.separated(
-                  itemCount: students.length,
-                  separatorBuilder: (_, _) => const Divider(height: 1),
-                  itemBuilder: (_, i) {
-                    final s = students[i];
-                    final studentId = s['id'] as int;
-                    final isSelected = _selectedStudentIds.contains(studentId);
-                    return ListTile(
-                      leading: GlassCheckbox(
-                        value: isSelected,
-                        onChanged: (_) => _toggleSelection(studentId),
-                      ),
-                      // 姓名#学号（学号灰色）
-                      title: StudentNameText(
-                        name: s['name'] as String,
-                        studentNumber: (s['student_number'] as String?) ?? '',
-                      ),
-                      subtitle: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(s['group_name'] as String? ?? ''),
-                          if (((s['include_in_group_total'] as int?) ?? 1) == 0)
-                            Text(
-                              '不参与小组总分',
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: Colors.orange[700],
-                              ),
-                            ),
-                        ],
-                      ),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (!_isSelectionMode)
-                            GlassIconAction(
-                              icon: const Icon(Icons.edit),
-                              size: 36,
-                              onPressed: () {
-                                widget.onShowStudentDialog(
-                                  student: Student(
-                                    id: s['id'] as int,
-                                    name: s['name'] as String,
-                                    studentNumber:
-                                        (s['student_number'] as String?) ?? '',
-                                    groupId: s['group_id'] as int?,
-                                    includeInGroupTotal:
-                                        ((s['include_in_group_total']
-                                                as int?) ??
-                                            1) ==
-                                        1,
-                                  ),
-                                );
-                              },
-                            ),
-                          if (!_isSelectionMode)
-                            GlassIconAction(
-                              icon: const Icon(Icons.delete),
-                              size: 36,
-                              onPressed: () {
-                                showDialog(
-                                  context: context,
-                                  builder: (ctx) => AlertDialog(
-                                    title: const Text('确认删除'),
-                                    content: Text('确定删除学生"${s['name']}"吗？'),
-                                    actions: [
-                                      GlassActionButton(
-                                        onPressed: () => Navigator.pop(ctx),
-                                        child: const Text('取消'),
-                                      ),
-                                      GlassActionButton(
-                                        variant: GlassActionVariant.prominent,
-                                        tintColor: Colors.red.withValues(
-                                          alpha: 0.55,
-                                        ),
-                                        foregroundColor: Colors.white,
-                                        onPressed: () async {
-                                          Navigator.pop(ctx);
-                                          if (!mounted) return;
-                                          // deleteStudent 第一件事是强制备份
-                                          // （createBackup(force:true)，不节流），
-                                          // 大库上要几百毫秒到几秒。这里必须给遮罩，
-                                          // 否则对话框一消失就像是「点了没反应」。
-                                          // 批量删除那边一直有这层，单个删除曾漏掉。
-                                          await runBusy(
-                                            context,
-                                            () => context
-                                                .read<StudentProvider>()
-                                                .deleteStudent(s['id'] as int),
-                                            message: '正在备份并删除学生…',
-                                          );
-                                        },
-                                        child: const Text('删除'),
-                                      ),
-                                    ],
-                                  ),
-                                );
-                              },
-                            ),
-                        ],
-                      ),
-                    );
-                  },
+              : ListView(
+                  children: [
+                    SettingsGroupCard(
+                      children: [
+                        for (int i = 0; i < students.length; i++)
+                          _buildStudentRow(context, students[i]),
+                      ],
+                    ),
+                  ],
                 ),
         ),
       ],
+    );
+  }
+
+  Widget _buildStudentRow(BuildContext context, Map<String, dynamic> s) {
+    final studentId = s['id'] as int;
+    final isSelected = _selectedStudentIds.contains(studentId);
+    return GlassListTile(
+      leading: GlassCheckbox(
+        value: isSelected,
+        onChanged: (_) => _toggleSelection(studentId),
+      ),
+      // 姓名#学号（学号灰色）
+      title: StudentNameText(
+        name: s['name'] as String,
+        studentNumber: (s['student_number'] as String?) ?? '',
+      ),
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(s['group_name'] as String? ?? ''),
+          if (((s['include_in_group_total'] as int?) ?? 1) == 0)
+            Text(
+              '不参与小组总分',
+              style: TextStyle(
+                fontSize: 12,
+                color: Theme.of(context).colorScheme.tertiary,
+              ),
+            ),
+        ],
+      ),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (!_isSelectionMode) ...[
+            GlassOnSolid(
+              child: GlassIconAction(
+                icon: const Icon(Icons.edit),
+                tooltip: '编辑学生',
+                size: 36,
+                onPressed: () {
+                  widget.onShowStudentDialog(
+                    student: Student(
+                      id: s['id'] as int,
+                      name: s['name'] as String,
+                      studentNumber: (s['student_number'] as String?) ?? '',
+                      groupId: s['group_id'] as int?,
+                      includeInGroupTotal:
+                          ((s['include_in_group_total'] as int?) ?? 1) == 1,
+                    ),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(width: 4),
+            GlassOnSolid(
+              child: GlassIconAction(
+                icon: const Icon(Icons.delete),
+                tooltip: '删除学生',
+                size: 36,
+                onPressed: () => _confirmDeleteStudent(s),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Future<void> _confirmDeleteStudent(Map<String, dynamic> s) async {
+    final confirmed = await confirmSettings(
+      context,
+      title: '确认删除',
+      message: '确定删除学生"${s['name']}"吗？',
+      confirmLabel: '删除',
+      destructive: true,
+    );
+    if (!confirmed || !mounted) return;
+    // deleteStudent 第一件事是强制备份（createBackup(force:true)，不节流），
+    // 大库上要几百毫秒到几秒。这里必须给遮罩，否则对话框一消失就像是
+    // 「点了没反应」。批量删除那边一直有这层，单个删除曾漏掉。
+    await runBusy(
+      context,
+      () => context.read<StudentProvider>().deleteStudent(s['id'] as int),
+      message: '正在备份并删除学生…',
     );
   }
 }

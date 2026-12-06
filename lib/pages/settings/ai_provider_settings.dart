@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../../services/ai_roster_service.dart';
 import '../../widgets/glass_buttons.dart';
 import '../../widgets/glass_controls.dart';
 import '../../widgets/glass_inputs.dart';
 import 'settings_common.dart';
+import 'settings_glass.dart';
 
 /// AI 服务商设置（可单独压栈，也可嵌入设置中心）。
 class AiProviderSettingsPage extends StatelessWidget {
@@ -12,12 +14,30 @@ class AiProviderSettingsPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return Scaffold(
-      appBar: AppBar(title: const Text('AI 服务商')),
-      // 单独压栈时没有设置骨架提供滚动，这里自行包一层。
-      body: const SingleChildScrollView(
-        padding: SettingsLayout.contentPadding,
-        child: AiProviderSettingsView(),
+      // 不用 AppBar：它是 Material 的（surfaceTint 染色 + Material 阴影），
+      // 和整页玻璃不是一个语言。顶栏改成一块玻璃条 + 返回键。
+      backgroundColor: scheme.brightness == Brightness.dark
+          ? const Color(0xFF000000)
+          : const Color(0xFFF2F2F7),
+      body: Column(
+        children: [
+          SafeArea(
+            bottom: false,
+            child: SettingsGlassHeader(
+              title: 'AI 服务商',
+              onBack: () => Navigator.of(context).maybePop(),
+            ),
+          ),
+          // 单独压栈时没有设置骨架提供滚动，这里自行包一层。
+          const Expanded(
+            child: SingleChildScrollView(
+              padding: SettingsLayout.contentPadding,
+              child: AiProviderSettingsView(),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -94,16 +114,16 @@ class _AiProviderSettingsViewState extends State<AiProviderSettingsView> {
       await s.save();
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
+      showSettingsMessage(
         context,
-      ).showSnackBar(SnackBar(content: Text('保存失败：${e.toString()}')));
+        message: '保存失败：${e.toString()}',
+        type: GlassToastType.error,
+      );
       return;
     }
     if (!mounted) return;
     if (!quiet) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已保存'), duration: Duration(seconds: 2)),
-      );
+      showSettingsMessage(context, message: '已保存');
     }
   }
 
@@ -193,8 +213,6 @@ class _AiProviderSettingsViewState extends State<AiProviderSettingsView> {
           ),
         ),
         const SizedBox(height: SettingsLayout.sectionSpacing),
-        const Divider(height: 1),
-        const SizedBox(height: SettingsLayout.sectionSpacing),
         const SettingsSectionTitle(title: '连接测试'),
         const SizedBox(height: 8),
         Row(
@@ -225,27 +243,25 @@ class _AiProviderSettingsViewState extends State<AiProviderSettingsView> {
         ),
         if (_testResult != null) ...[
           const SizedBox(height: 12),
-          Container(
+          GlassContainer.card(
             width: double.infinity,
             padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: _testOk ? Colors.green.shade50 : Colors.red.shade50,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(
-                color: _testOk ? Colors.green.shade200 : Colors.red.shade200,
-              ),
-            ),
+            surfaceStyle: GlassSurfaceStyle.solid,
+            shape: const LiquidRoundedSuperellipse(borderRadius: 14),
+            color: _testOk
+                ? Colors.green.withValues(alpha: 0.12)
+                : Theme.of(context).colorScheme.error.withValues(alpha: 0.12),
             child: Text(
               _testResult!,
               style: TextStyle(
                 fontSize: 12,
-                color: _testOk ? Colors.green.shade800 : Colors.red.shade800,
+                color: _testOk
+                    ? Colors.green.shade800
+                    : Theme.of(context).colorScheme.error,
               ),
             ),
           ),
         ],
-        const SizedBox(height: SettingsLayout.sectionSpacing),
-        const Divider(height: 1),
         const SizedBox(height: SettingsLayout.sectionSpacing),
         const SettingsSectionTitle(title: '说明'),
         const SizedBox(height: 8),

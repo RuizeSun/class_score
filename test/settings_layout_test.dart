@@ -11,6 +11,7 @@ import 'package:class_score/providers/score_provider.dart';
 import 'package:class_score/providers/student_provider.dart';
 import 'package:class_score/widgets/glass_buttons.dart';
 import 'package:class_score/widgets/glass_controls.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:class_score/widgets/motion.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -128,7 +129,7 @@ const List<String> _sectionTitles = [
 ];
 
 Future<void> _openSection(WidgetTester tester, String title) async {
-  await tester.tap(find.widgetWithText(ListTile, title));
+  await tester.tap(find.widgetWithText(GlassListTile, title));
   await tester.pumpAndSettle();
 }
 
@@ -251,7 +252,7 @@ void main() {
     expect(find.byType(SettingsSectionScaffold), findsOneWidget);
     expect(find.byType(FadeThroughSwitcher), findsOneWidget);
 
-    await tester.tap(find.widgetWithText(ListTile, '分组管理'));
+    await tester.tap(find.widgetWithText(GlassListTile, '分组管理'));
     await tester.pump();
     // 过渡前半段：新分项已在树中，但尚未开始淡入
     await tester.pump(const Duration(milliseconds: 90));

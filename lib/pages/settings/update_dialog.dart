@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../../services/update_service.dart';
 import '../../widgets/glass_buttons.dart';
+import 'settings_glass.dart';
 
 /// 弹出「发现新版本」对话框。
 ///
@@ -12,9 +14,12 @@ Future<void> showUpdateAvailableDialog(
   BuildContext context,
   UpdateCheckResult update,
 ) {
-  return showDialog<void>(
-    context: context,
+  // 用一块玻璃面板承载，而不是 Material 的 AlertDialog。
+  return showGlassPanel<void>(
+    context,
     barrierDismissible: false,
+    maxWidth: 460,
+    maxHeight: 640,
     builder: (_) => _UpdateDialog(update: update),
   );
 }
@@ -88,14 +93,28 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     final update = widget.update;
     final notes = update.releaseNotes.trim();
 
-    return AlertDialog(
-      title: const Text('发现新版本'),
-      content: SizedBox(
-        width: 420,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(20, 18, 20, 4),
+          child: Text(
+            '发现新版本',
+            style: TextStyle(
+              fontSize: 17,
+              fontWeight: FontWeight.w600,
+              color: theme.colorScheme.onSurface,
+            ),
+          ),
+        ),
+        Flexible(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
             Text(
               '当前版本：v' + update.currentVersion,
               style: theme.textTheme.bodyMedium
@@ -130,22 +149,39 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                 ),
               ),
             ],
-            const SizedBox(height: 16),
-            _buildPhaseArea(theme),
-          ],
-        ),
-      ),
-      actions: [
-        GlassActionButton(
-          onPressed: _busy ? null : () => Navigator.of(context).pop(),
-          child: const Text('暂不更新'),
-        ),
-        if (_phase == _UpdatePhase.confirm || _phase == _UpdatePhase.error)
-          GlassActionButton(
-            onPressed: _startUpdate,
-            variant: GlassActionVariant.prominent,
-            child: Text(_phase == _UpdatePhase.error ? '重试' : '立即更新'),
+                const SizedBox(height: 16),
+                _buildPhaseArea(theme),
+              ],
+            ),
           ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 12, 12),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              GlassOnSolid(
+                child: GlassActionButton(
+                  onPressed: _busy
+                      ? null
+                      : () => Navigator.of(context, rootNavigator: true).pop(),
+                  child: const Text('暂不更新'),
+                ),
+              ),
+              if (_phase == _UpdatePhase.confirm ||
+                  _phase == _UpdatePhase.error) ...[
+                const SizedBox(width: 8),
+                GlassOnSolid(
+                  child: GlassActionButton(
+                    onPressed: _startUpdate,
+                    variant: GlassActionVariant.prominent,
+                    child: Text(_phase == _UpdatePhase.error ? '重试' : '立即更新'),
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
       ],
     );
   }
@@ -163,7 +199,10 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            LinearProgressIndicator(value: _progress),
+            GlassProgressIndicator.linear(
+              value: _progress ?? 0,
+              height: 5,
+            ),
             const SizedBox(height: 8),
             Text(
               _progress == null

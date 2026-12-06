@@ -3,6 +3,8 @@ import 'package:provider/provider.dart';
 
 import '../providers/score_item_provider.dart';
 import '../providers/score_provider.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
+
 import 'glass_buttons.dart';
 import 'glass_controls.dart';
 import 'glass_inputs.dart';
@@ -209,23 +211,42 @@ class ScoreRecordTile extends StatelessWidget {
             const SizedBox(width: 8),
             // 窄栏：操作收进溢出菜单，优先保证姓名与分数可读
             if (compact)
-              GlassIconFrame(
-                size: 36,
-                child: PopupMenuButton<String>(
-                  padding: EdgeInsets.zero,
+              // 溢出菜单用 GlassMenu：Material 的 PopupMenuButton 会自己画一块
+              // 深色 elevation 阴影 + 灰底 Tooltip，和整片玻璃对不上（用户报的
+              // 「阴影不对」说的就是它）。
+              GlassMenu(
+                menuWidth: 190,
+                autoAdjustToScreen: true,
+                settings: overlayGlassSettings,
+                // Windows Impeller 下 GlassMenu/GlassPopover 默认走 BlendGroup，浮层内容
+                // 会整体不绘制（只剩一块空玻璃）；platformViewBackdrop 让它们退回
+                // BackdropFilter 路径，才能正常显示。
+                platformViewBackdrop: true,
+                triggerBuilder: (context, toggle) => GlassIconAction(
                   tooltip: '更多操作',
-                  onSelected: (value) => switch (value) {
-                    'history' => _handleShowHistory(context),
-                    'delete' => _handleDelete(context),
-                    _ => _handleEdit(context),
-                  },
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(value: 'edit', child: Text('编辑记录')),
-                    PopupMenuItem(value: 'history', child: Text('查看修改记录')),
-                    PopupMenuItem(value: 'delete', child: Text('删除')),
-                  ],
-                  child: const Icon(Icons.more_vert, size: 20),
+                  icon: const Icon(Icons.more_vert, size: 20),
+                  size: 36,
+                  foregroundColor: Colors.blueGrey,
+                  onPressed: toggle,
                 ),
+                items: [
+                  GlassMenuItem(
+                    title: '编辑记录',
+                    icon: const Icon(Icons.edit_outlined),
+                    onTap: () => _handleEdit(context),
+                  ),
+                  GlassMenuItem(
+                    title: '查看修改记录',
+                    icon: const Icon(Icons.history),
+                    onTap: () => _handleShowHistory(context),
+                  ),
+                  GlassMenuItem(
+                    title: '删除',
+                    icon: const Icon(Icons.delete_outline),
+                    isDestructive: true,
+                    onTap: () => _handleDelete(context),
+                  ),
+                ],
               )
             else ...[
               // 编辑记录（修改分值/变动原因/评分项关联；所有记录可用）

@@ -144,17 +144,20 @@ void main() {
     expect(find.text('4秒'), findsNWidgets(2));
 
     // 展开选项：0 这一档读作「不显示」，而不是「0秒」
+    //
+    // 选项面板现在由 GlassMenu 承载（从这一行变形展开的玻璃浮层），不再是
+    // Material 的 SimpleDialog。
     await tester.ensureVisible(countdown);
     await tester.pumpAndSettle();
     await tester.tap(countdown);
     await tester.pumpAndSettle();
-    expect(find.byType(SimpleDialog), findsOneWidget);
     expect(find.text('不显示'), findsOneWidget);
     expect(find.text('0秒'), findsNothing);
 
-    // 不选中任何值直接关掉，避免触发写库
-    Navigator.pop(tester.element(find.byType(SimpleDialog)));
+    // 不选中任何值，点浮层外的遮罩关掉，避免触发写库
+    await tester.tapAt(const Offset(4, 4));
     await tester.pumpAndSettle();
+    expect(find.text('不显示'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 }

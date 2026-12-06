@@ -3,7 +3,7 @@
 ## 元信息
 
 - Flutter **fvm 3.47.9**（.fvmrc 与 CI 两处同步）；仅 Windows。**已发 1.7.1**（26b1f31）；1.7.0=3261df9、1.6.4=338f3e2。
-- last_verified：2026-12-03，1.7.1 发版核验通过（GitHub/Gitee 双通道 sha256 一致、内置 ca 已进包）。
+- last_verified：2026-12-05，设置页全量转液态玻璃（溢出菜单用 `GlassMenu`，下拉框按用户要求**回滚**为 `MenuAnchor` 承载 + 玻璃面板）、`flutter analyze lib test` 47 条（全 info/warning，0 error）、`flutter test` 400 条全绿（含新增 4 个守卫用例）。发版核验仍以 2026-12-03 的 1.7.1 为准（GitHub/Gitee 双通道 sha256 一致、内置 ca 已进包）。
 
 ## 一句话
 
@@ -11,8 +11,8 @@ Flutter(Windows) 班级量化评分桌面应用：数据存本地 SQLite，PIN+U
 
 ## 目录地图
 
-- `lib/main.dart` 入口/Provider 注册/托盘浮窗/`_beginStartup`；`lib/pages/{core,dashboard,score,analysis,settings,student,desktop_bar}`；`lib/providers/` 7 个 ChangeNotifier；`lib/models/` 手写 toMap/fromMap；`database_helper.dart` 库版本 **11**，设置存 app_settings
-- `lib/services/` 窗口/托盘/天气/备份/导入/更新/heavy_compute/sync/trusted_roots；`lib/widgets/` glass_*；`windows/runner/` C++；`test/` 377 例
+- `lib/main.dart` 入口/Provider 注册/托盘浮窗/`_beginStartup`；`lib/pages/{core,dashboard,score,analysis,settings,student,desktop_bar}`；`lib/providers/` 7 个 ChangeNotifier；`lib/models/` 手写 toMap/fromMap；`database_helper.dart` 库版本 **12**，设置存 app_settings
+- `lib/services/` 窗口/托盘/天气/备份/导入/更新/heavy_compute/sync/trusted_roots；`lib/widgets/` glass_*；`windows/runner/` C++；`test/` 400 例
 
 ## 核心链路
 
@@ -75,8 +75,12 @@ sqflite_common_ffi / fl_chart,csv,excel,file_picker / window_manager,desktop_mul
 
 - 加 Tab：`pages/` 新建 → `home_page.dart` 的 `_pages`/destinations；查询页联动用 `externalFilter`/`onClearExternalFilter`。
 - 加设置子页：`settings_hub_page.dart` 枚举/副标题/标题/构建四处都加（switch 穷举）；页内跳转用静态钩子。
-- 改状态：`providers/`，新 Provider 在 `main.dart` 注册。改模型：`models/` + `_onCreate`/`_onUpgrade` 且 version 递增（当前 11）。
+- 改状态：`providers/`，新 Provider 在 `main.dart` 注册。改模型：`models/` + `_onCreate`/`_onUpgrade` 且 version 递增（当前 12）。
 - 按钮用 `glass_buttons.dart`，选择控件用 `glass_controls.dart`；勿直接用 Material 按钮/开关。
+- **设置页一律液态玻璃**：分组卡 `SettingsGroupCard` / 表单块 `SettingsPanelCard`（都在 `pages/settings/settings_glass.dart`），行用 `GlassListTile` / `GlassSwitchTile` / `GlassCheckboxTile` / `GlassRadioTile`，弹窗用 `GlassDialog.show` / `confirmSettings` / `showGlassPanel`，单选列表用 `GlassMenu`（不是 `SimpleDialog`），提示用 `showSettingsMessage`（`GlassToast`，不是 `SnackBar`）。**禁止** `ListTile` / `AlertDialog` / `SimpleDialog` / `SwitchListTile` / `TextButton` / `Card` / `Divider` / `AppBar` / `showSnackBar`——`test/settings_material_free_test.dart` 会直接报红。
+- 实心卡（`GlassSurfaceStyle.solid`）里的玻璃按钮必须包一层 `GlassOnSolid`，否则 `GlassButton` 会退化成纯色填充（debug 下还会打印 warn）。
+- 溢出菜单（更多操作 / 导入）用 `GlassMenu` + `overlayGlassSettings` + **`platformViewBackdrop: true`**，**不要用 `PopupMenuButton`**——Material 的菜单面板会自画一层深色矩形 elevation 阴影。`platformViewBackdrop` 不能省：Windows Impeller 下 `GlassMenu`/`GlassPopover` 默认走 BlendGroup，浮层内容整体不绘制、只剩一块空玻璃（2026-12-05 实测，`flutter test` 里发现不了，必须真实 `flutter build windows` 跑起来看）。
+- **下拉框 `GlassDropdownField` 保持 `MenuAnchor` 承载 + `GlassContainer` 面板**（`MenuStyle` 里 `backgroundColor`/`shadowColor` 显式置透明、`elevation: 0`）。2026-12-05 曾改成 `GlassPopover`（弹簧形变开场动画），用户真机看过之后要求「回滚下拉框的改动」，已回滚；不要再改回去，也不要给它加开场动画。
 - 原生通道：`windows/runner/*.cpp`，Dart 常量在 `desktop_window_service.dart`。退出用 `app_quit.cpp QuitApplicationNow()`，勿用 `window_manager.destroy()`（5.8s vs 0.14s）。
 - 打包：`fvm flutter build windows --release`；CI 由 commit `build: <版本号>` 推 main。**未获授权严禁发版**。
 - AI 选学生：`ai_roster_capture_page` → `ai_roster_process_page` → `AiRosterService.recognize` → `roster_matcher`；配置存 `ai_roster_settings`。

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:provider/provider.dart';
 import '../../models/schedule_adjustment.dart';
 import '../../providers/auth_provider.dart';
@@ -8,6 +9,7 @@ import '../../widgets/glass_controls.dart';
 import '../../widgets/glass_inputs.dart';
 import '../../widgets/loading_state.dart';
 import 'settings_common.dart';
+import 'settings_glass.dart';
 
 /// Show dialog to add or edit a course schedule.
 ///
@@ -30,20 +32,23 @@ void showCourseScheduleDialog(
     text: schedule?['end_time'] as String? ?? '',
   );
 
-  showDialog(
+  // 表单里的错误提示要能改写对话框内部状态，而 actions 在 StatefulBuilder 之外，
+  // 所以先把 setter 接出来（内容构建时赋值），action 里再回调。
+  StateSetter? setDialogState;
+
+  GlassDialog.show<void>(
     context: context,
-    builder: (ctx) => StatefulBuilder(
-      builder: (ctx, setDialogState) => AlertDialog(
-        title: Text(isEditing ? '编辑课程' : '添加课程'),
-        content: Column(
+    title: isEditing ? '编辑课程' : '添加课程',
+    barrierDismissible: true,
+    content: StatefulBuilder(
+      builder: (ctx, setLocalState) {
+        setDialogState = setLocalState;
+        return Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             GlassDropdownField<int>(
               initialValue: selectedWeekday,
-              decoration: const InputDecoration(
-                labelText: '星期',
-                border: OutlineInputBorder(),
-              ),
+              decoration: const InputDecoration(labelText: '星期'),
               items: [1, 2, 3, 4, 5, 6, 7]
                   .map(
                     (d) => DropdownMenuItem(
@@ -52,13 +57,11 @@ void showCourseScheduleDialog(
                     ),
                   )
                   .toList(),
-              onChanged: (v) => setDialogState(() => selectedWeekday = v!),
+              onChanged: (v) =>
+                  setDialogState?.call(() => selectedWeekday = v!),
             ),
             const SizedBox(height: 12),
-            GlassInput(
-              controller: nameController,
-              label: '课程名称',
-            ),
+            GlassInput(controller: nameController, label: '课程名称'),
             const SizedBox(height: 12),
             Row(
               children: [
@@ -97,61 +100,63 @@ void showCourseScheduleDialog(
               ),
             ],
           ],
-        ),
-        actions: [
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          GlassActionButton(
-            variant: GlassActionVariant.prominent,
-            onPressed: () {
-              final name = nameController.text.trim();
-              final start = ScheduleImportService.parseScheduleTime(
-                startController.text,
-              );
-              final end = ScheduleImportService.parseScheduleTime(
-                endController.text,
-              );
-
-              if (name.isEmpty) {
-                setDialogState(() => errorText = '请输入课程名称');
-                return;
-              }
-              if (start == null) {
-                setDialogState(() => errorText = '开始时间格式不正确，例如 08:00');
-                return;
-              }
-              if (end == null) {
-                setDialogState(() => errorText = '结束时间格式不正确，例如 09:40');
-                return;
-              }
-              if (end.compareTo(start) <= 0) {
-                setDialogState(() => errorText = '结束时间需晚于开始时间');
-                return;
-              }
-
-              final map = {
-                'weekday': selectedWeekday,
-                'course_name': name,
-                'start_time': start,
-                'end_time': end,
-              };
-              if (isEditing) {
-                context.read<AuthProvider>().updateCourseSchedule(
-                  schedule['id'] as int,
-                  map,
-                );
-              } else {
-                context.read<AuthProvider>().addCourseSchedule(map);
-              }
-              Navigator.pop(ctx);
-            },
-            child: const Text('确定'),
-          ),
-        ],
-      ),
+        );
+      },
     ),
+    actions: [
+      GlassDialogAction(
+        label: '取消',
+        onPressed: () => Navigator.of(context, rootNavigator: true).pop(),
+      ),
+      GlassDialogAction(
+        label: '确定',
+        isPrimary: true,
+        // GlassDialogAction 自己不会 pop：校验不通过时**不 pop** 就留在原地，
+        // 这正是我们要的「红字提示 + 对话框不关」。
+        onPressed: () {
+          final name = nameController.text.trim();
+          final start = ScheduleImportService.parseScheduleTime(
+            startController.text,
+          );
+          final end = ScheduleImportService.parseScheduleTime(
+            endController.text,
+          );
+
+          if (name.isEmpty) {
+            setDialogState?.call(() => errorText = '请输入课程名称');
+            return;
+          }
+          if (start == null) {
+            setDialogState?.call(() => errorText = '开始时间格式不正确，例如 08:00');
+            return;
+          }
+          if (end == null) {
+            setDialogState?.call(() => errorText = '结束时间格式不正确，例如 09:40');
+            return;
+          }
+          if (end.compareTo(start) <= 0) {
+            setDialogState?.call(() => errorText = '结束时间需晚于开始时间');
+            return;
+          }
+
+          final map = {
+            'weekday': selectedWeekday,
+            'course_name': name,
+            'start_time': start,
+            'end_time': end,
+          };
+          if (isEditing) {
+            context.read<AuthProvider>().updateCourseSchedule(
+              schedule['id'] as int,
+              map,
+            );
+          } else {
+            context.read<AuthProvider>().addCourseSchedule(map);
+          }
+          Navigator.of(context, rootNavigator: true).pop();
+        },
+      ),
+    ],
   );
 }
 
@@ -329,9 +334,7 @@ void showScheduleAdjustmentDialog(BuildContext context, {DateTime? date}) {
 
   void showMessage(String message) {
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(message)));
+    showSettingsMessage(context, message: message);
   }
 
   void selectDate(DateTime day, StateSetter setDialogState) {
@@ -372,97 +375,106 @@ void showScheduleAdjustmentDialog(BuildContext context, {DateTime? date}) {
     );
   }
 
-  showDialog<void>(
+  StateSetter? setDialogState;
+
+  GlassDialog.show<void>(
     context: context,
-    builder: (ctx) => StatefulBuilder(
-      builder: (ctx, setDialogState) {
+    title: '设置调休',
+    barrierDismissible: true,
+    content: StatefulBuilder(
+      builder: (ctx, setLocalState) {
+        setDialogState = setLocalState;
         final selectedAdjustment = auth.adjustmentFor(selectedDate);
         final hasCourses =
             selectedValue >= 1 &&
             selectedValue <= 7 &&
             auth.courseSchedules.any((s) => s['weekday'] == selectedValue);
 
-        return AlertDialog(
-          title: const Text('设置调休'),
-          content: SizedBox(
-            width: 480,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                _buildAdjustmentWeekNav(
-                  weekStart: weekStart,
-                  minWeekStart: minWeekStart,
-                  maxWeekStart: maxWeekStart,
-                  currentWeekStart: currentWeekStart,
-                  onShiftWeek: (days) => setDialogState(
-                    () => weekStart = weekStart.add(Duration(days: days)),
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _buildAdjustmentWeekNav(
+              weekStart: weekStart,
+              minWeekStart: minWeekStart,
+              maxWeekStart: maxWeekStart,
+              currentWeekStart: currentWeekStart,
+              onShiftWeek: (days) => setLocalState(
+                () => weekStart = weekStart.add(Duration(days: days)),
+              ),
+              onBackToThisWeek: () => selectDate(today, setLocalState),
+            ),
+            const SizedBox(height: 8),
+            const Text('调休日期'),
+            const SizedBox(height: 6),
+            _buildAdjustmentDateChips(
+              auth: auth,
+              weekStart: weekStart,
+              selectedDate: selectedDate,
+              onSelect: (day) => selectDate(day, setLocalState),
+            ),
+            const SizedBox(height: 16),
+            _buildAdjustmentWeekdayField(
+              auth: auth,
+              selectedDate: selectedDate,
+              selectedValue: selectedValue,
+              onChanged: (v) => setLocalState(() {
+                selectedValue = v;
+                errorText = null;
+              }),
+            ),
+            const SizedBox(height: 8),
+            _buildAdjustmentHint(selectedValue, hasCourses),
+            if (selectedAdjustment != null) ...[
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '该日期已设置：'
+                      '${ScheduleAdjustment.describeWeekday(selectedAdjustment['weekday'] as int)}',
+                      style: TextStyle(
+                        fontSize: SettingsLayout.hintFontSize,
+                        color: Theme.of(ctx).colorScheme.primary,
+                      ),
+                    ),
                   ),
-                  onBackToThisWeek: () => selectDate(today, setDialogState),
-                ),
-                const SizedBox(height: 8),
-                const Text('调休日期'),
-                const SizedBox(height: 6),
-                _buildAdjustmentDateChips(
-                  auth: auth,
-                  weekStart: weekStart,
-                  selectedDate: selectedDate,
-                  onSelect: (day) => selectDate(day, setDialogState),
-                ),
-                const SizedBox(height: 16),
-                _buildAdjustmentWeekdayField(
-                  auth: auth,
-                  selectedDate: selectedDate,
-                  selectedValue: selectedValue,
-                  onChanged: (v) => setDialogState(() {
-                    selectedValue = v;
-                    errorText = null;
-                  }),
-                ),
-                const SizedBox(height: 8),
-                _buildAdjustmentHint(selectedValue, hasCourses),
-                if (selectedAdjustment != null) ...[
-                  const SizedBox(height: 4),
-                  Text(
-                    '该日期已设置：'
-                    '${ScheduleAdjustment.describeWeekday(selectedAdjustment['weekday'] as int)}',
-                    style: TextStyle(
-                      fontSize: SettingsLayout.hintFontSize,
-                      color: Colors.blue.shade700,
+                  GlassOnSolid(
+                    child: GlassActionButton(
+                      height: 30,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      fontSize: 13,
+                      onPressed: () async {
+                        final target = selectedDate;
+                        Navigator.of(context, rootNavigator: true).pop();
+                        await auth.removeScheduleAdjustment(target);
+                        if (!context.mounted) return;
+                        showMessage(
+                          '已清除 ${ScheduleAdjustment.formatMonthDay(target)} 的调休',
+                        );
+                      },
+                      child: const Text('清除该日调休'),
                     ),
                   ),
                 ],
-                _buildAdjustmentError(errorText),
-              ],
-            ),
-          ),
-          actions: [
-            if (selectedAdjustment != null)
-              GlassActionButton(
-                onPressed: () async {
-                  final target = selectedDate;
-                  await auth.removeScheduleAdjustment(target);
-                  if (!context.mounted) return;
-                  Navigator.pop(ctx);
-                  showMessage(
-                    '已清除 ${ScheduleAdjustment.formatMonthDay(target)} 的调休',
-                  );
-                },
-                child: const Text('清除该日调休'),
               ),
-            GlassActionButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('取消'),
-            ),
-            GlassActionButton(
-              onPressed: () => submit(setDialogState),
-              variant: GlassActionVariant.prominent,
-              child: const Text('确定'),
-            ),
+            ],
+            _buildAdjustmentError(errorText),
           ],
         );
       },
     ),
+    actions: [
+      GlassDialogAction(
+        label: '取消',
+        onPressed: () => Navigator.of(context, rootNavigator: true).pop(),
+      ),
+      GlassDialogAction(
+        label: '确定',
+        isPrimary: true,
+        onPressed: () => submit(setDialogState!),
+      ),
+    ],
   );
 }
 
@@ -664,118 +676,116 @@ class _CourseScheduleManagementViewState
     List<String> errorLogs,
   ) {
     bool overwrite = false;
-    return showDialog<int>(
+    return GlassDialog.show<int>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('导入课程表预览'),
-          content: SizedBox(
-            width: 460,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('共找到 ${imported.length} 条课程安排'),
-                if (errorLogs.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Text(
-                      '${errorLogs.length} 条记录被跳过',
-                      style: TextStyle(color: Colors.orange.shade800),
-                    ),
-                  ),
-                const SizedBox(height: 12),
-                const Text(
-                  '预览（前 10 条）：',
-                  style: TextStyle(fontWeight: FontWeight.bold),
+      title: '导入课程表预览',
+      barrierDismissible: true,
+      content: StatefulBuilder(
+        builder: (ctx, setDialogState) => Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('共找到 ${imported.length} 条课程安排'),
+            if (errorLogs.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  '${errorLogs.length} 条记录被跳过',
+                  style: TextStyle(color: Colors.orange.shade800),
                 ),
-                const SizedBox(height: 8),
-                SizedBox(
-                  height: 220,
-                  child: ListView(
-                    children: imported
-                        .take(10)
-                        .map(
-                          (s) => Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 2),
-                            child: Text(
-                              '${AuthProvider.weekdayNames[s.weekday] ?? '周${s.weekday}'}  '
-                              '${s.startTime}-${s.endTime}  ${s.courseName}',
-                            ),
-                          ),
-                        )
-                        .toList(),
-                  ),
-                ),
-                if (imported.length > 10)
-                  Text('... 还有 ${imported.length - 10} 条'),
-                if (errorLogs.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  GlassActionButton.icon(
-                    onPressed: () => _showErrorsDialog(errorLogs),
-                    icon: const Icon(Icons.error_outline, size: 18),
-                    label: Text('查看跳过的 ${errorLogs.length} 条记录'),
-                    height: 34,
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    fontSize: 13,
-                  ),
-                ],
-                GlassCheckboxTile(
-                  title: const Text('覆盖导入（清空现有课程表后导入）'),
-                  subtitle: const Text(
-                    '警告：将删除当前所有课程安排',
-                    style: TextStyle(color: Colors.red),
-                  ),
-                  value: overwrite,
-                  onChanged: (v) => setDialogState(() => overwrite = v),
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                ),
-              ],
+              ),
+            const SizedBox(height: 12),
+            const Text(
+              '预览（前 10 条）：',
+              style: TextStyle(fontWeight: FontWeight.bold),
             ),
-          ),
-          actions: [
-            GlassActionButton(
-              onPressed: () => Navigator.pop(ctx, 0),
-              child: const Text('取消'),
+            const SizedBox(height: 8),
+            SizedBox(
+              height: 220,
+              child: ListView(
+                children: imported
+                    .take(10)
+                    .map(
+                      (s) => Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Text(
+                          '${AuthProvider.weekdayNames[s.weekday] ?? '周${s.weekday}'}  '
+                          '${s.startTime}-${s.endTime}  ${s.courseName}',
+                        ),
+                      ),
+                    )
+                    .toList(),
+              ),
             ),
-            GlassActionButton(
-              onPressed: () => Navigator.pop(ctx, overwrite ? -1 : 1),
-              variant: GlassActionVariant.prominent,
-              child: Text(overwrite ? '确认覆盖导入' : '确认追加导入'),
+            if (imported.length > 10) Text('... 还有 ${imported.length - 10} 条'),
+            if (errorLogs.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              GlassActionButton.icon(
+                onPressed: () => _showErrorsDialog(errorLogs),
+                icon: const Icon(Icons.error_outline, size: 18),
+                label: Text('查看跳过的 ${errorLogs.length} 条记录'),
+                height: 34,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                fontSize: 13,
+              ),
+            ],
+            GlassCheckboxTile(
+              title: const Text('覆盖导入（清空现有课程表后导入）'),
+              subtitle: const Text(
+                '警告：将删除当前所有课程安排',
+                style: TextStyle(color: Colors.red),
+              ),
+              value: overwrite,
+              onChanged: (v) => setDialogState(() => overwrite = v),
+              dense: true,
             ),
           ],
         ),
-      ),
+      ), // StatefulBuilder
+      actions: [
+        GlassDialogAction(
+          label: '取消',
+          onPressed: () => Navigator.of(context, rootNavigator: true).pop(0),
+        ),
+        GlassDialogAction(
+          label: overwrite ? '确认覆盖导入' : '确认追加导入',
+          isPrimary: true,
+          isDestructive: overwrite,
+          onPressed: () => Navigator.of(
+            context,
+            rootNavigator: true,
+          ).pop(overwrite ? -1 : 1),
+        ),
+      ],
     );
   }
 
   Future<void> _showErrorsDialog(List<String> errors) {
-    return showDialog<void>(
+    return GlassDialog.show<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('跳过的记录（${errors.length}）'),
-        content: SizedBox(
-          width: 480,
-          height: 320,
-          child: ListView(
-            children: errors
-                .map(
-                  (e) => Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 2),
-                    child: Text(e, style: const TextStyle(fontSize: 13)),
-                  ),
-                )
-                .toList(),
-          ),
+      title: '跳过的记录（${errors.length}）',
+      barrierDismissible: true,
+      content: SizedBox(
+        width: 480,
+        height: 320,
+        child: ListView(
+          children: errors
+              .map(
+                (e) => Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Text(e, style: const TextStyle(fontSize: 13)),
+                ),
+              )
+              .toList(),
         ),
-        actions: [
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('关闭'),
-          ),
-        ],
       ),
+      actions: [
+        GlassDialogAction(
+          label: '关闭',
+          isPrimary: true,
+          onPressed: () => Navigator.of(context, rootNavigator: true).pop(),
+        ),
+      ],
     );
   }
 
@@ -1087,10 +1097,11 @@ class _CourseScheduleManagementViewState
           ),
           if (hasNotes)
             for (final note in notes)
-              InkWell(
+              GestureDetector(
                 key: ValueKey(
                   'grid-adjustment-${ScheduleAdjustment.dateKey(note.date)}',
                 ),
+                behavior: HitTestBehavior.opaque,
                 onTap: () => widget.onShowAdjustmentDialog(date: note.date),
                 child: Padding(
                   padding: const EdgeInsets.only(top: 2),
@@ -1146,7 +1157,8 @@ class _CourseScheduleManagementViewState
     String end,
     List<Map<String, dynamic>> items,
   ) {
-    return InkWell(
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: () => widget.onShowCourseDialog(
         schedule: {'weekday': weekday, 'start_time': start, 'end_time': end},
       ),
@@ -1177,8 +1189,8 @@ class _CourseScheduleManagementViewState
       child: Row(
         children: [
           Expanded(
-            child: InkWell(
-              borderRadius: BorderRadius.circular(6),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
               onTap: () => widget.onShowCourseDialog(schedule: schedule),
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
@@ -1193,7 +1205,8 @@ class _CourseScheduleManagementViewState
               ),
             ),
           ),
-          InkWell(
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
             onTap: () => _confirmDeleteSchedule(schedule),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
@@ -1264,7 +1277,7 @@ class _CourseScheduleManagementViewState
                   ),
                 ),
         ),
-        const Divider(height: 1),
+        const GlassDivider(),
         Align(
           alignment: Alignment.centerLeft,
           child: Padding(
@@ -1409,38 +1422,22 @@ class _CourseScheduleManagementViewState
     required String confirmText,
     bool destructive = false,
   }) {
-    return showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(title),
-        content: Text(content),
-        actions: [
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            variant: GlassActionVariant.prominent,
-            tintColor: destructive ? Colors.red.withValues(alpha: 0.55) : null,
-            foregroundColor: destructive ? Colors.white : null,
-            child: Text(confirmText),
-          ),
-        ],
-      ),
-    );
+    return confirmSettings(
+      context,
+      title: title,
+      message: content,
+      confirmLabel: confirmText,
+      destructive: destructive,
+    ).then((value) => value);
   }
 
   void _showMessage(String message, {bool isError = false}) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(message),
-          backgroundColor: isError ? Colors.red : Colors.green,
-        ),
-      );
+    showSettingsMessage(
+      context,
+      message: message,
+      type: isError ? GlassToastType.error : GlassToastType.success,
+    );
   }
 }
 

@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:provider/provider.dart';
 import '../../providers/auth_provider.dart';
 import '../../widgets/glass_buttons.dart';
 import '../../widgets/glass_controls.dart';
 import '../../widgets/glass_inputs.dart';
 import 'settings_common.dart';
+import 'settings_glass.dart';
 
 /// Show dialog to write a USB key.
 void showWriteKeyDialog(BuildContext context) {
@@ -17,100 +19,65 @@ void showWriteKeyDialog(BuildContext context) {
   // 同时把「加载中」和「未检测到 U 盘」混为同一种显示。
   final drivesFuture = context.read<AuthProvider>().getAvailableUsbDrives();
 
-  showDialog(
+  GlassDialog.show<void>(
     context: context,
-    builder: (ctx) => StatefulBuilder(
-      builder: (ctx, setDialogState) {
+    title: '写入密钥到 U 盘',
+    barrierDismissible: true,
+    content: StatefulBuilder(
+      builder: (ctx, setLocalState) {
         return FutureBuilder<List<String>>(
           future: drivesFuture,
           builder: (ctx, snapshot) {
             final loading =
                 snapshot.connectionState == ConnectionState.waiting;
             final drives = snapshot.data ?? const <String>[];
-            return AlertDialog(
-              title: const Text('写入密钥到 U 盘'),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (loading)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 12),
-                      child: Row(
-                        children: [
-                          SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2.4),
-                          ),
-                          SizedBox(width: 10),
-                          Text('正在检测 U 盘…'),
-                        ],
-                      ),
-                    )
-                  else
-                    GlassDropdownField<String>(
-                      initialValue: selectedDrive,
-                      decoration: const InputDecoration(
-                        labelText: '选择 U 盘驱动器',
-                        border: OutlineInputBorder(),
-                      ),
-                      items: drives.isEmpty
-                          ? [
-                              const DropdownMenuItem(
-                                value: null,
-                                child: Text('未检测到 U 盘'),
-                              ),
-                            ]
-                          : drives
-                                .map(
-                                  (d) => DropdownMenuItem(
-                                    value: d,
-                                    child: Text(d),
-                                  ),
-                                )
-                                .toList(),
-                      onChanged: (v) =>
-                          setDialogState(() => selectedDrive = v),
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (loading)
+                  // 不定进度的转圈保留 Material：GlassProgressIndicator 的
+                  // 不定态会 `repeat()`，测试里 pumpAndSettle 永不收敛。
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 12),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2.4),
+                        ),
+                        SizedBox(width: 10),
+                        Text('正在检测 U 盘…'),
+                      ],
                     ),
-                  const SizedBox(height: 12),
-                  GlassInput(
-                    label: '密钥名称（可选）',
-                    hint: '如：金士顿 U 盘',
-                    onChanged: (v) => label = v,
-                  ),
-                ],
-              ),
-              actions: [
-                GlassActionButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  child: const Text('取消'),
-                ),
-                GlassActionButton(
-                  variant: GlassActionVariant.prominent,
-                  onPressed: selectedDrive == null
-                      ? null
-                      : () async {
-                          final auth = context.read<AuthProvider>();
-                          final success = await auth.writeKeyToUsb(
-                            selectedDrive!,
-                            label: label.isEmpty ? null : label,
-                          );
-                          if (ctx.mounted) {
-                            Navigator.pop(ctx);
-                            if (success) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(content: Text('密钥写入成功')),
-                              );
-                            } else {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text(auth.errorMessage ?? '写入失败'),
+                  )
+                else
+                  GlassDropdownField<String>(
+                    initialValue: selectedDrive,
+                    decoration: const InputDecoration(labelText: '选择 U 盘驱动器'),
+                    items: drives.isEmpty
+                        ? [
+                            const DropdownMenuItem(
+                              value: null,
+                              child: Text('未检测到 U 盘'),
+                            ),
+                          ]
+                        : drives
+                              .map(
+                                (d) => DropdownMenuItem(
+                                  value: d,
+                                  child: Text(d),
                                 ),
-                              );
-                            }
-                          }
-                        },
-                  child: const Text('写入'),
+                              )
+                              .toList(),
+                    onChanged: (v) =>
+                        setLocalState(() => selectedDrive = v),
+                  ),
+                const SizedBox(height: 12),
+                GlassInput(
+                  label: '密钥名称（可选）',
+                  hint: '如：金士顿 U 盘',
+                  onChanged: (v) => label = v,
                 ),
               ],
             );
@@ -118,67 +85,78 @@ void showWriteKeyDialog(BuildContext context) {
         );
       },
     ),
+    actions: [
+      GlassDialogAction(
+        label: '取消',
+        onPressed: () => Navigator.of(context, rootNavigator: true).pop(),
+      ),
+      GlassDialogAction(
+        label: '写入',
+        isPrimary: true,
+        onPressed: () {
+          final drive = selectedDrive;
+          if (drive == null) return;
+          final auth = context.read<AuthProvider>();
+          // 先关对话框再写盘：写入可能要几秒，留在对话框里会让人以为卡住。
+          Navigator.of(context, rootNavigator: true).pop();
+          auth
+              .writeKeyToUsb(drive, label: label.isEmpty ? null : label)
+              .then((success) {
+                if (!context.mounted) return;
+                showSettingsMessage(
+                  context,
+                  message: success ? '密钥写入成功' : (auth.errorMessage ?? '写入失败'),
+                  type: success ? GlassToastType.success : GlassToastType.error,
+                );
+              });
+        },
+      ),
+    ],
   );
 }
 
 /// Show dialog to rename a USB key.
 void showRenameKeyDialog(BuildContext context, int id, String currentLabel) {
   final controller = TextEditingController(text: currentLabel);
-  showDialog(
+  GlassDialog.show<void>(
     context: context,
-    builder: (ctx) => AlertDialog(
-      title: const Text('重命名密钥'),
-      content: GlassInput(
-        controller: controller,
-        label: '密钥名称',
-        autofocus: true,
-      ),
-      actions: [
-        GlassActionButton(
-          onPressed: () => Navigator.pop(ctx),
-          child: const Text('取消'),
-        ),
-        GlassActionButton(
-          variant: GlassActionVariant.prominent,
-          onPressed: () {
-            final newLabel = controller.text.trim();
-            if (newLabel.isNotEmpty) {
-              context.read<AuthProvider>().renameUsbKey(id, newLabel);
-              Navigator.pop(ctx);
-            }
-          },
-          child: const Text('确定'),
-        ),
-      ],
+    title: '重命名密钥',
+    barrierDismissible: true,
+    content: GlassInput(
+      controller: controller,
+      label: '密钥名称',
+      autofocus: true,
     ),
+    actions: [
+      GlassDialogAction(
+        label: '取消',
+        onPressed: () => Navigator.of(context, rootNavigator: true).pop(),
+      ),
+      GlassDialogAction(
+        label: '确定',
+        isPrimary: true,
+        onPressed: () {
+          final newLabel = controller.text.trim();
+          if (newLabel.isEmpty) return;
+          context.read<AuthProvider>().renameUsbKey(id, newLabel);
+          Navigator.of(context, rootNavigator: true).pop();
+        },
+      ),
+    ],
   );
 }
 
 /// Show dialog to confirm deletion of a USB key.
-void confirmDeleteKey(BuildContext context, int id) {
-  showDialog(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      title: const Text('确认删除'),
-      content: const Text('确定删除此密钥记录吗？'),
-      actions: [
-        GlassActionButton(
-          onPressed: () => Navigator.pop(ctx),
-          child: const Text('取消'),
-        ),
-        GlassActionButton(
-          variant: GlassActionVariant.prominent,
-          tintColor: Colors.red.withValues(alpha: 0.55),
-          foregroundColor: Colors.white,
-          onPressed: () {
-            context.read<AuthProvider>().deleteUsbKey(id);
-            Navigator.pop(ctx);
-          },
-          child: const Text('删除'),
-        ),
-      ],
-    ),
+Future<void> confirmDeleteKey(BuildContext context, int id) async {
+  final confirmed = await confirmSettings(
+    context,
+    title: '确认删除',
+    message: '确定删除此密钥记录吗？',
+    confirmLabel: '删除',
+    destructive: true,
   );
+  if (!confirmed || !context.mounted) return;
+  await context.read<AuthProvider>().deleteUsbKey(id);
 }
 
 /// 可嵌入 SettingsHubPage 的密钥管理视图（不包含 Scaffold/AppBar）。
@@ -235,57 +213,64 @@ class UsbKeyManagementView extends StatelessWidget {
               ? const SettingsEmptyState(
                   icon: Icons.usb,
                   message: '暂无已注册的 U 盘密钥',
-                  hint: '点击上方“写入密钥”注册第一个密钥',
+                  hint: '点击上方"写入密钥"注册第一个密钥',
                 )
-              : ListView.separated(
-                  itemCount: keys.length,
-                  separatorBuilder: (_, _) => const Divider(height: 1),
-                  itemBuilder: (_, i) {
-                    final key = keys[i];
-                    return ListTile(
-                      leading: const Icon(Icons.usb),
-                      title: Text(key['label'] as String? ?? ''),
-                      subtitle: Text(
-                        '创建于 ${(key['created_at'] as String).replaceFirst('T', ' ').substring(0, 19)}',
-                      ),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          GlassIconAction(
-                            icon: const Icon(Icons.edit),
-                            tooltip: '重命名',
-                            size: 36,
-                            onPressed: () async {
-                              if (needsPin &&
-                                  onVerifyPinForUsbActions != null) {
-                                final verified =
-                                    await onVerifyPinForUsbActions!();
-                                if (!verified) return;
-                              }
-                              onRenameKey(
-                                key['id'] as int,
-                                key['label'] as String? ?? '',
-                              );
-                            },
+              : ListView(
+                  children: [
+                    SettingsGroupCard(
+                      children: [
+                        for (final key in keys)
+                          GlassListTile(
+                            leading: const Icon(Icons.usb),
+                            title: Text(key['label'] as String? ?? ''),
+                            subtitle: Text(
+                              '创建于 ${(key['created_at'] as String).replaceFirst('T', ' ').substring(0, 19)}',
+                            ),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                GlassOnSolid(
+                                  child: GlassIconAction(
+                                    icon: const Icon(Icons.edit),
+                                    tooltip: '重命名',
+                                    size: 36,
+                                    onPressed: () async {
+                                      if (needsPin &&
+                                          onVerifyPinForUsbActions != null) {
+                                        final verified =
+                                            await onVerifyPinForUsbActions!();
+                                        if (!verified) return;
+                                      }
+                                      onRenameKey(
+                                        key['id'] as int,
+                                        key['label'] as String? ?? '',
+                                      );
+                                    },
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                GlassOnSolid(
+                                  child: GlassIconAction(
+                                    icon: const Icon(Icons.delete),
+                                    tooltip: '删除密钥',
+                                    size: 36,
+                                    onPressed: () async {
+                                      if (needsPin &&
+                                          onVerifyPinForUsbActions != null) {
+                                        final verified =
+                                            await onVerifyPinForUsbActions!();
+                                        if (!verified) return;
+                                      }
+                                      onDeleteKey(key['id'] as int);
+                                    },
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
-                          GlassIconAction(
-                            icon: const Icon(Icons.delete),
-                            tooltip: '删除密钥',
-                            size: 36,
-                            onPressed: () async {
-                              if (needsPin &&
-                                  onVerifyPinForUsbActions != null) {
-                                final verified =
-                                    await onVerifyPinForUsbActions!();
-                                if (!verified) return;
-                              }
-                              onDeleteKey(key['id'] as int);
-                            },
-                          ),
-                        ],
-                      ),
-                    );
-                  },
+                      ],
+                    ),
+                  ],
                 ),
         ),
       ],

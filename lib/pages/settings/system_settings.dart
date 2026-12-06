@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:provider/provider.dart';
 import 'package:path/path.dart' as p;
 import 'package:file_picker/file_picker.dart';
@@ -11,12 +12,12 @@ import '../../providers/score_item_provider.dart';
 import '../../services/backup_service.dart';
 import '../../services/heavy_compute.dart';
 import '../../services/update_service.dart';
-import '../../widgets/glass_buttons.dart';
 import '../../widgets/glass_controls.dart';
 import '../../widgets/loading_state.dart';
 import 'pin_dialogs.dart';
 import 'update_dialog.dart';
 import 'settings_common.dart';
+import 'settings_glass.dart';
 
 /// System settings view for use in SettingsHubPage.
 class SystemSettingsView extends StatefulWidget {
@@ -31,6 +32,9 @@ class _SystemSettingsViewState extends State<SystemSettingsView> {
   String _buildNumber = '';
   bool _checkingUpdate = false;
   UpdateSourcePreference _sourcePreference = UpdateSourcePreference.auto;
+
+  /// 自动回锁间隔的候选值（分钟，0 = 永不自动回锁）。
+  static const List<int> _autoLockOptions = [1, 3, 5, 10, 15, 30, 60, 0];
 
   @override
   void initState() {
@@ -56,33 +60,7 @@ class _SystemSettingsViewState extends State<SystemSettingsView> {
     }
   }
 
-  Future<void> _showSourcePreferenceDialog() async {
-    final selected = await showDialog<UpdateSourcePreference>(
-      context: context,
-      builder: (ctx) => SimpleDialog(
-        title: const Text('更新源顺序'),
-        children: UpdateSourcePreference.values
-            .map(
-              (value) => SimpleDialogOption(
-                onPressed: () => Navigator.pop(ctx, value),
-                child: Row(
-                  children: [
-                    Icon(
-                      _sourcePreference == value
-                          ? Icons.radio_button_checked
-                          : Icons.radio_button_unchecked,
-                      size: 20,
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(child: Text(_sourcePreferenceLabel(value))),
-                  ],
-                ),
-              ),
-            )
-            .toList(),
-      ),
-    );
-    if (selected == null) return;
+  Future<void> _selectSourcePreference(UpdateSourcePreference selected) async {
     await UpdateService.instance.saveSourcePreference(selected);
     if (!mounted) return;
     setState(() => _sourcePreference = selected);
@@ -113,39 +91,10 @@ class _SystemSettingsViewState extends State<SystemSettingsView> {
     return '解锁后 $hours 小时 $remaining 分钟自动上锁';
   }
 
-  Future<void> _showAutoLockDialog(AuthProvider auth) async {
-    const options = <int>[1, 3, 5, 10, 15, 30, 60, 0];
-    final selected = await showDialog<int>(
-      context: context,
-      builder: (ctx) => SimpleDialog(
-        title: const Text('自动回锁间隔'),
-        children: options
-            .map(
-              (minutes) => SimpleDialogOption(
-                onPressed: () => Navigator.pop(ctx, minutes),
-                child: Row(
-                  children: [
-                    Icon(
-                      auth.autoLockMinutes == minutes
-                          ? Icons.radio_button_checked
-                          : Icons.radio_button_unchecked,
-                      size: 20,
-                    ),
-                    const SizedBox(width: 12),
-                    Text(minutes <= 0 ? '永不自动回锁' : '$minutes 分钟'),
-                  ],
-                ),
-              ),
-            )
-            .toList(),
-      ),
-    );
-    if (selected != null) {
-      await auth.setAutoLockMinutes(selected);
-    }
-  }
+  String _autoLockOptionLabel(int minutes) =>
+      minutes <= 0 ? '永不自动回锁' : '$minutes 分钟';
 
-  /// 手动检查更新：有新版弹更新弹窗；已是最新 / 失败用 SnackBar 提示。
+  /// 手动检查更新：有新版弹更新弹窗；已是最新 / 失败用玻璃消息提示。
   ///
   /// 失败时把 [UpdateCheckException] 里的逐条原因原样展示（哪个域名失败、为什么），
   /// 否则在「网页能打开 GitHub 但程序报错」的环境里完全没法定位。
@@ -156,8 +105,9 @@ class _SystemSettingsViewState extends State<SystemSettingsView> {
       final update = await UpdateService.instance.checkForUpdate();
       if (!mounted) return;
       if (!update.updateAvailable) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('当前已是最新版本 v${update.latestVersion}')),
+        showSettingsMessage(
+          context,
+          message: '当前已是最新版本 v${update.latestVersion}',
         );
       } else {
         await showUpdateAvailableDialog(context, update);
@@ -173,37 +123,39 @@ class _SystemSettingsViewState extends State<SystemSettingsView> {
     }
   }
 
-  /// 失败原因可能很长（两个数据源各一条），SnackBar 放不下就改成可复制弹窗。
+  /// 失败原因可能很长（两个数据源各一条），玻璃消息放不下就改成可复制弹窗。
   Future<void> _showUpdateFailure(String message) async {
     if (message.length <= 80) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(message)));
+      showSettingsMessage(
+        context,
+        message: message,
+        type: GlassToastType.error,
+      );
       return;
     }
-    await showDialog<void>(
+    await GlassDialog.show<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('检查更新失败'),
-        content: SizedBox(
-          width: 460,
-          child: SingleChildScrollView(
-            child: SelectableText(message, style: const TextStyle(fontSize: 13)),
-          ),
-        ),
-        actions: [
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx),
-            variant: GlassActionVariant.prominent,
-            child: const Text('知道了'),
-          ),
-        ],
+      title: '检查更新失败',
+      // GlassAlertPlatter 已经把 content 包在 Flexible + SingleChildScrollView
+      // 里，这里只要给出宽度即可，不需要自己再套一层滚动。
+      content: SizedBox(
+        width: 460,
+        child: SelectableText(message, style: const TextStyle(fontSize: 13)),
       ),
+      actions: [
+        GlassDialogAction(
+          label: '知道了',
+          isPrimary: true,
+          onPressed: () => Navigator.of(context, rootNavigator: true).pop(),
+        ),
+      ],
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final auth = context.watch<AuthProvider>();
+    final scheme = Theme.of(context).colorScheme;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -211,109 +163,140 @@ class _SystemSettingsViewState extends State<SystemSettingsView> {
         // ---- 解锁与安全 ----
         const SettingsSectionTitle(title: '解锁与安全'),
         const SizedBox(height: 8),
-        GlassSwitchTile(
-          contentPadding: EdgeInsets.zero,
-          secondary: const Icon(Icons.password),
-          title: const Text('启用长密码解锁'),
-          subtitle: const Text('开启后解锁时可输入最多100位密码，只要包含原始6位PIN码即可成功解锁'),
-          value: auth.useLongPin,
-          onChanged: (value) => auth.setUseLongPin(value),
-        ),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.lock_clock),
-          title: const Text('自动回锁间隔'),
-          subtitle: Text(_autoLockLabel(auth.autoLockMinutes)),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () => _showAutoLockDialog(auth),
+        SettingsGroupCard(
+          children: [
+            GlassSwitchTile(
+              secondary: const Icon(Icons.password),
+              title: const Text('启用长密码解锁'),
+              subtitle: const Text('开启后解锁时可输入最多100位密码，只要包含原始6位PIN码即可成功解锁'),
+              value: auth.useLongPin,
+              onChanged: (value) => auth.setUseLongPin(value),
+            ),
+            SettingsChoiceRow<int>(
+              icon: Icons.lock_clock,
+              title: '自动回锁间隔',
+              subtitle: _autoLockLabel(auth.autoLockMinutes),
+              value: auth.autoLockMinutes,
+              options: _autoLockOptions,
+              labelOf: _autoLockOptionLabel,
+              menuWidth: 200,
+              onChanged: (minutes) => auth.setAutoLockMinutes(minutes),
+            ),
+          ],
         ),
 
-        const Divider(height: 1),
         const SizedBox(height: SettingsLayout.sectionSpacing),
 
         // ---- 数据与重置 ----
         const SettingsSectionTitle(title: '数据与重置'),
         const SizedBox(height: 8),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.download),
-          title: const Text('导出数据库'),
-          onTap: () => exportDatabase(context),
-        ),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.upload),
-          title: const Text('导入数据库（覆盖）'),
-          onTap: () => importDatabase(context),
-        ),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.table_chart),
-          title: const Text('导出积分为表格'),
-          onTap: () => exportScores(context),
-        ),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.clear_all),
-          title: const Text('清除全部评分记录'),
-          onTap: () => clearAllScores(context),
-        ),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.refresh),
-          title: const Text('重置数据库'),
-          onTap: () => resetDatabase(context),
-        ),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.settings_backup_restore),
-          title: const Text('重置全部设置（数据库和设置）'),
-          onTap: () => resetAllSettings(context),
+        SettingsGroupCard(
+          children: [
+            GlassListTile(
+              leading: const Icon(Icons.download),
+              title: const Text('导出数据库'),
+              onTap: () => exportDatabase(context),
+            ),
+            GlassListTile(
+              leading: const Icon(Icons.upload),
+              title: const Text('导入数据库（覆盖）'),
+              onTap: () => importDatabase(context),
+            ),
+            GlassListTile(
+              leading: const Icon(Icons.table_chart),
+              title: const Text('导出积分为表格'),
+              onTap: () => exportScores(context),
+            ),
+            GlassListTile(
+              leading: const Icon(Icons.clear_all),
+              title: const Text('清除全部评分记录'),
+              onTap: () => clearAllScores(context),
+            ),
+            GlassListTile(
+              leading: const Icon(Icons.refresh),
+              title: const Text('重置数据库'),
+              onTap: () => resetDatabase(context),
+            ),
+            GlassListTile(
+              leading: const Icon(Icons.settings_backup_restore),
+              title: const Text('重置全部设置（数据库和设置）'),
+              onTap: () => resetAllSettings(context),
+            ),
+          ],
         ),
 
-        const Divider(height: 1),
         const SizedBox(height: SettingsLayout.sectionSpacing),
 
         // ---- 关于与更新 ----
         const SettingsSectionTitle(title: '关于与更新'),
         const SizedBox(height: 8),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.system_update),
-          title: const Text('检查更新'),
-          subtitle: const Text('从 Gitee / GitHub Releases 检查并安装新版本'),
-          trailing: _checkingUpdate
-              ? const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Icon(Icons.chevron_right),
-          onTap: _checkForUpdate,
-        ),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.swap_vert),
-          title: const Text('更新源顺序'),
-          subtitle: Text(_sourcePreferenceLabel(_sourcePreference)),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: _showSourcePreferenceDialog,
+        SettingsGroupCard(
+          children: [
+            GlassListTile(
+              leading: const Icon(Icons.system_update),
+              title: const Text('检查更新'),
+              subtitle: const Text('从 Gitee / GitHub Releases 检查并安装新版本'),
+              // 确定性进度的玻璃控件在库里只有 linear；圆形的不定态会
+              // `repeat()` 挂死 pumpAndSettle，所以这一格保留 Material 的小转圈
+              // ——它是「动画状态」，不是 Material 表面。
+              trailing: _checkingUpdate
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : GlassListTile.chevron,
+              onTap: _checkForUpdate,
+            ),
+            SettingsChoiceRow<UpdateSourcePreference>(
+              icon: Icons.swap_vert,
+              title: '更新源顺序',
+              subtitle: _sourcePreferenceLabel(_sourcePreference),
+              value: _sourcePreference,
+              options: UpdateSourcePreference.values,
+              labelOf: _sourcePreferenceLabel,
+              menuWidth: 300,
+              onChanged: _selectSourcePreference,
+            ),
+          ],
         ),
 
-        const Divider(height: 1),
-        Row(
-          children: [
-            const Icon(Icons.info_outline, size: 20),
-            const SizedBox(width: 12),
-            Text('版本号：$_version', style: const TextStyle(color: Colors.grey)),
-            if (_buildNumber.isNotEmpty) ...[
-              const Text('  |  ', style: TextStyle(color: Colors.grey)),
-              Text(
-                'build $_buildNumber',
-                style: const TextStyle(color: Colors.grey),
+        const SizedBox(height: 8),
+        Padding(
+          padding: const EdgeInsets.only(left: 4),
+          child: Row(
+            children: [
+              Icon(
+                Icons.info_outline,
+                size: 20,
+                color: scheme.onSurface.withValues(alpha: 0.55),
               ),
+              const SizedBox(width: 12),
+              Text(
+                '版本号：$_version',
+                style: TextStyle(
+                  fontSize: 13,
+                  color: scheme.onSurface.withValues(alpha: 0.55),
+                ),
+              ),
+              if (_buildNumber.isNotEmpty) ...[
+                Text(
+                  '  |  ',
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: scheme.onSurface.withValues(alpha: 0.55),
+                  ),
+                ),
+                Text(
+                  'build $_buildNumber',
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: scheme.onSurface.withValues(alpha: 0.55),
+                  ),
+                ),
+              ],
             ],
-          ],
+          ),
         ),
       ],
     );
@@ -323,9 +306,11 @@ class _SystemSettingsViewState extends State<SystemSettingsView> {
 Future<void> exportDatabase(BuildContext context) async {
   final auth = context.read<AuthProvider>();
   if (!auth.isUnlocked) {
-    ScaffoldMessenger.of(
+    showSettingsMessage(
       context,
-    ).showSnackBar(const SnackBar(content: Text('请先解锁后再导出数据库')));
+      message: '请先解锁后再导出数据库',
+      type: GlassToastType.warning,
+    );
     return;
   }
   try {
@@ -336,13 +321,15 @@ Future<void> exportDatabase(BuildContext context) async {
       () => BackupService.instance.createBackup(force: true),
       message: '正在导出数据库…',
     );
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text('备份已创建: $path')));
+    if (!context.mounted) return;
+    showSettingsMessage(context, message: '备份已创建: $path');
   } catch (e) {
-    ScaffoldMessenger.of(
+    if (!context.mounted) return;
+    showSettingsMessage(
       context,
-    ).showSnackBar(SnackBar(content: Text('导出失败: $e')));
+      message: '导出失败: $e',
+      type: GlassToastType.error,
+    );
   }
 }
 
@@ -350,9 +337,11 @@ Future<void> importDatabase(BuildContext context) async {
   await showPinDialog(context, (pin) async {
     final auth = context.read<AuthProvider>();
     if (!auth.verifyPin(pin)) {
-      ScaffoldMessenger.of(
+      showSettingsMessage(
         context,
-      ).showSnackBar(const SnackBar(content: Text('PIN 验证失败')));
+        message: 'PIN 验证失败',
+        type: GlassToastType.error,
+      );
       return;
     }
     // 使用文件选择器让用户挑选本地 JSON 文件
@@ -362,16 +351,22 @@ Future<void> importDatabase(BuildContext context) async {
     );
     if (result == null || result.files.isEmpty) {
       // 用户取消选择
-      ScaffoldMessenger.of(
+      if (!context.mounted) return;
+      showSettingsMessage(
         context,
-      ).showSnackBar(const SnackBar(content: Text('未选择文件')));
+        message: '未选择文件',
+        type: GlassToastType.warning,
+      );
       return;
     }
     final path = result.files.single.path;
     if (path == null) {
-      ScaffoldMessenger.of(
+      if (!context.mounted) return;
+      showSettingsMessage(
         context,
-      ).showSnackBar(const SnackBar(content: Text('文件路径无效')));
+        message: '文件路径无效',
+        type: GlassToastType.error,
+      );
       return;
     }
     // 读取 + 解码 + 清库 + 写回整库：耗时且会阻塞，期间给出明确反馈。
@@ -385,15 +380,12 @@ Future<void> importDatabase(BuildContext context) async {
       },
       message: '正在导入数据库…',
     );
-    if (success) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('导入成功')));
-    } else {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('导入失败')));
-    }
+    if (!context.mounted) return;
+    showSettingsMessage(
+      context,
+      message: success ? '导入成功' : '导入失败',
+      type: success ? GlassToastType.success : GlassToastType.error,
+    );
   });
 }
 
@@ -401,9 +393,11 @@ Future<void> exportScores(BuildContext context) async {
   await showPinDialog(context, (pin) async {
     final auth = context.read<AuthProvider>();
     if (!auth.verifyPin(pin)) {
-      ScaffoldMessenger.of(
+      showSettingsMessage(
         context,
-      ).showSnackBar(const SnackBar(content: Text('PIN 验证失败')));
+        message: 'PIN 验证失败',
+        type: GlassToastType.error,
+      );
       return;
     }
     try {
@@ -434,13 +428,15 @@ Future<void> exportScores(BuildContext context) async {
       final filePath = p.join(BackupService.instance.backupDir, fileName);
       final file = File(filePath);
       await file.writeAsString(csvContent);
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('积分已导出为表格至 $filePath')));
+      if (!context.mounted) return;
+      showSettingsMessage(context, message: '积分已导出为表格至 $filePath');
     } catch (e) {
-      ScaffoldMessenger.of(
+      if (!context.mounted) return;
+      showSettingsMessage(
         context,
-      ).showSnackBar(SnackBar(content: Text('导出积分失败: $e')));
+        message: '导出积分失败: $e',
+        type: GlassToastType.error,
+      );
     }
   });
 }
@@ -448,34 +444,24 @@ Future<void> exportScores(BuildContext context) async {
 /// 清除全部评分记录（需要验证PIN）
 Future<void> clearAllScores(BuildContext context) async {
   // 先让用户确认操作
-  final confirmed = await showDialog<bool>(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      title: const Text('确认清除'),
-      content: const Text('确定要清除所有评分记录吗？此操作不可恢复。'),
-      actions: [
-        GlassActionButton(
-          onPressed: () => Navigator.pop(ctx, false),
-          child: const Text('取消'),
-        ),
-        GlassActionButton(
-          onPressed: () => Navigator.pop(ctx, true),
-          variant: GlassActionVariant.prominent,
-          tintColor: Colors.red.withValues(alpha: 0.55),
-          foregroundColor: Colors.white,
-          child: const Text('清除'),
-        ),
-      ],
-    ),
+  final confirmed = await confirmSettings(
+    context,
+    title: '确认清除',
+    message: '确定要清除所有评分记录吗？此操作不可恢复。',
+    confirmLabel: '清除',
+    destructive: true,
   );
-  if (confirmed != true) return;
+  if (!confirmed) return;
 
+  if (!context.mounted) return;
   await showPinDialog(context, (pin) async {
     final auth = context.read<AuthProvider>();
     if (!auth.verifyPin(pin)) {
-      ScaffoldMessenger.of(
+      showSettingsMessage(
         context,
-      ).showSnackBar(const SnackBar(content: Text('PIN 验证失败')));
+        message: 'PIN 验证失败',
+        type: GlassToastType.error,
+      );
       return;
     }
     await runBusy(
@@ -485,9 +471,8 @@ Future<void> clearAllScores(BuildContext context) async {
     );
     // 清除评分记录后需要刷新 ScoreProvider 的缓存数据
     await context.read<ScoreItemProvider>().loadItems();
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('全部评分记录已清除')));
+    if (!context.mounted) return;
+    showSettingsMessage(context, message: '全部评分记录已清除');
   });
 }
 
@@ -495,9 +480,11 @@ Future<void> resetDatabase(BuildContext context) async {
   await showPinDialog(context, (pin) async {
     final auth = context.read<AuthProvider>();
     if (!auth.verifyPin(pin)) {
-      ScaffoldMessenger.of(
+      showSettingsMessage(
         context,
-      ).showSnackBar(const SnackBar(content: Text('PIN 验证失败')));
+        message: 'PIN 验证失败',
+        type: GlassToastType.error,
+      );
       return;
     }
     await runBusy(
@@ -511,9 +498,8 @@ Future<void> resetDatabase(BuildContext context) async {
       context.read<StudentProvider>().loadStudents(),
       context.read<ScoreItemProvider>().loadItems(),
     ]);
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('数据库已重置')));
+    if (!context.mounted) return;
+    showSettingsMessage(context, message: '数据库已重置');
   });
 }
 
@@ -521,9 +507,11 @@ Future<void> resetAllSettings(BuildContext context) async {
   await showPinDialog(context, (pin) async {
     final auth = context.read<AuthProvider>();
     if (!auth.verifyPin(pin)) {
-      ScaffoldMessenger.of(
+      showSettingsMessage(
         context,
-      ).showSnackBar(const SnackBar(content: Text('PIN 验证失败')));
+        message: 'PIN 验证失败',
+        type: GlassToastType.error,
+      );
       return;
     }
     await runBusy(
@@ -540,8 +528,7 @@ Future<void> resetAllSettings(BuildContext context) async {
       context.read<StudentProvider>().loadStudents(),
       context.read<ScoreItemProvider>().loadItems(),
     ]);
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('全部设置已重置')));
+    if (!context.mounted) return;
+    showSettingsMessage(context, message: '全部设置已重置');
   });
 }

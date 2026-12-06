@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:path/path.dart' as p;
 
 import '../../database/database_helper.dart';
@@ -21,6 +22,7 @@ import '../../widgets/glass_inputs.dart';
 import '../../widgets/loading_state.dart';
 import '../../widgets/sync_progress.dart';
 import 'settings_common.dart';
+import 'settings_glass.dart';
 
 /// 设置 → 多端同步。
 ///
@@ -195,8 +197,10 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
   Future<void> _save({bool enable = false}) async {
     final config = _draftConfig();
     if (!config.isComplete) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请把端点、桶名、Access Key、Secret Key 填全')),
+      showSettingsMessage(
+        context,
+        message: '请把端点、桶名、Access Key、Secret Key 填全',
+        type: GlassToastType.warning,
       );
       return;
     }
@@ -221,14 +225,14 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
         _configured = true;
         _enabled = enable || _enabled;
       });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(enable ? '已开启同步' : '已保存')),
-      );
+      showSettingsMessage(context, message: enable ? '已开启同步' : '已保存');
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
+      showSettingsMessage(
         context,
-      ).showSnackBar(SnackBar(content: Text('保存失败：$error')));
+        message: '保存失败：$error',
+        type: GlassToastType.error,
+      );
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -244,8 +248,10 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
   Future<void> _exportConfigFile() async {
     final config = _draftConfig();
     if (!config.isComplete) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请先把端点、桶名和两个密钥填全再导出')),
+      showSettingsMessage(
+        context,
+        message: '请先把端点、桶名和两个密钥填全再导出',
+        type: GlassToastType.warning,
       );
       return;
     }
@@ -254,8 +260,10 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
     final password = choice.password;
     if (password != null &&
         password.length < SyncConfigFile.minPasswordLength) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('口令太短：至少 6 位，否则加密形同虚设')),
+      showSettingsMessage(
+        context,
+        message: '口令太短：至少 6 位，否则加密形同虚设',
+        type: GlassToastType.warning,
       );
       return;
     }
@@ -271,9 +279,11 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
       );
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
+      showSettingsMessage(
         context,
-      ).showSnackBar(SnackBar(content: Text('打开保存对话框失败：$error')));
+        message: '打开保存对话框失败：$error',
+        type: GlassToastType.error,
+      );
       return;
     }
     if (target == null || target.isEmpty) return;
@@ -294,20 +304,17 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
         message: password == null ? '正在导出配置…' : '正在加密并导出配置…',
       );
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            password == null
-                ? '已导出到 $path（未加密，注意保管）'
-                : '已加密导出到 $path',
-          ),
-        ),
+      showSettingsMessage(
+        context,
+        message: password == null ? '已导出到 $path（未加密，注意保管）' : '已加密导出到 $path',
       );
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
+      showSettingsMessage(
         context,
-      ).showSnackBar(SnackBar(content: Text('导出失败：$error')));
+        message: '导出失败：$error',
+        type: GlassToastType.error,
+      );
     }
   }
 
@@ -326,9 +333,11 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
       source = result?.files.single.path;
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
+      showSettingsMessage(
         context,
-      ).showSnackBar(SnackBar(content: Text('打开选择对话框失败：$error')));
+        message: '打开选择对话框失败：$error',
+        type: GlassToastType.error,
+      );
       return;
     }
     if (source == null || source.isEmpty) return;
@@ -342,9 +351,11 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
       encrypted = _needsPassword(content);
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
+      showSettingsMessage(
         context,
-      ).showSnackBar(SnackBar(content: Text('读取文件失败：$error')));
+        message: '读取文件失败：$error',
+        type: GlassToastType.error,
+      );
       return;
     }
     if (!mounted) return;
@@ -368,17 +379,17 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
       SyncService.instance.invalidateConfig();
       await _load();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('配置已导入。需要的话在上面打开「开启多端同步」。'),
-        ),
-      );
+      showSettingsMessage(context, message: '配置已导入。需要的话在上面打开「开启多端同步」。');
     } catch (error) {
       if (!mounted) return;
-      final message = error is SyncConfigFileException ? error.message : '$error';
-      ScaffoldMessenger.of(
+      final message = error is SyncConfigFileException
+          ? error.message
+          : '$error';
+      showSettingsMessage(
         context,
-      ).showSnackBar(SnackBar(content: Text('导入失败：$message')));
+        message: '导入失败：$message',
+        type: GlassToastType.error,
+      );
     }
   }
 
@@ -401,60 +412,66 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
     var encrypt = true;
     var obscure = true;
     try {
-      final result = await showDialog<({String? password})>(
+      return await GlassDialog.show<({String? password})>(
         context: context,
-        builder: (dialogContext) => StatefulBuilder(
-          builder: (dialogContext, setLocal) => AlertDialog(
-            title: const Text('导出同步配置'),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  '文件里包含访问密钥。加密后需要口令才能导入，'
-                  '换机时请把口令一起带好——口令丢了文件就打不开了。',
-                  style: TextStyle(fontSize: SettingsLayout.hintFontSize),
+        title: '导出同步配置',
+        barrierDismissible: true,
+        // 表单状态（是否加密、口令是否明文）交给 StatefulBuilder 管；
+        // GlassAlertPlatter 已经把内容包在可滚动区里，这里只要 Column(min)。
+        content: StatefulBuilder(
+          builder: (dialogContext, setLocal) => Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '文件里包含访问密钥。加密后需要口令才能导入，'
+                '换机时请把口令一起带好——口令丢了文件就打不开了。',
+                style: TextStyle(
+                  fontSize: SettingsLayout.hintFontSize,
+                  color: Theme.of(
+                    dialogContext,
+                  ).colorScheme.onSurface.withValues(alpha: 0.65),
                 ),
-                const SizedBox(height: 12),
-                GlassSwitchTile(
-                  contentPadding: EdgeInsets.zero,
-                  value: encrypt,
-                  onChanged: (value) => setLocal(() => encrypt = value),
-                  title: const Text('加密保存'),
-                  dense: true,
-                ),
-                if (encrypt) ...[
-                  const SizedBox(height: 8),
-                  GlassInput(
-                    controller: controller,
-                    label: '口令（至少 6 位）',
-                    obscureText: obscure,
-                    suffixIcon: Icon(
-                      obscure ? Icons.visibility_off : Icons.visibility,
-                      size: 18,
-                    ),
-                    onSuffixTap: () => setLocal(() => obscure = !obscure),
+              ),
+              const SizedBox(height: 12),
+              GlassSwitchTile(
+                value: encrypt,
+                onChanged: (value) => setLocal(() => encrypt = value),
+                title: const Text('加密保存'),
+                dense: true,
+              ),
+              if (encrypt) ...[
+                const SizedBox(height: 8),
+                GlassInput(
+                  controller: controller,
+                  label: '口令（至少 6 位）',
+                  obscureText: obscure,
+                  suffixIcon: Icon(
+                    obscure ? Icons.visibility_off : Icons.visibility,
+                    size: 18,
                   ),
-                ],
-              ],
-            ),
-            actions: [
-              GlassActionButton(
-                onPressed: () => Navigator.of(dialogContext).pop(),
-                child: const Text('取消'),
-              ),
-              GlassActionButton(
-                onPressed: () => Navigator.of(dialogContext).pop(
-                  (password: encrypt ? controller.text : null),
+                  onSuffixTap: () => setLocal(() => obscure = !obscure),
                 ),
-                variant: GlassActionVariant.prominent,
-                child: const Text('导出'),
-              ),
+              ],
             ],
           ),
         ),
+        actions: [
+          GlassDialogAction(
+            label: '取消',
+            onPressed: () =>
+                Navigator.of(context, rootNavigator: true).pop(null),
+          ),
+          GlassDialogAction(
+            label: '导出',
+            isPrimary: true,
+            onPressed: () => Navigator.of(
+              context,
+              rootNavigator: true,
+            ).pop((password: encrypt ? controller.text : null)),
+          ),
+        ],
       );
-      return result;
     } finally {
       controller.dispose();
     }
@@ -465,36 +482,36 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
     final controller = TextEditingController();
     var obscure = true;
     try {
-      return await showDialog<String>(
+      return await GlassDialog.show<String>(
         context: context,
-        builder: (dialogContext) => StatefulBuilder(
-          builder: (dialogContext, setLocal) => AlertDialog(
-            title: const Text('这个配置已加密'),
-            content: GlassInput(
-              controller: controller,
-              label: '口令',
-              obscureText: obscure,
-              autofocus: true,
-              suffixIcon: Icon(
-                obscure ? Icons.visibility_off : Icons.visibility,
-                size: 18,
-              ),
-              onSuffixTap: () => setLocal(() => obscure = !obscure),
+        title: '这个配置已加密',
+        barrierDismissible: true,
+        content: StatefulBuilder(
+          builder: (dialogContext, setLocal) => GlassInput(
+            controller: controller,
+            label: '口令',
+            obscureText: obscure,
+            autofocus: true,
+            suffixIcon: Icon(
+              obscure ? Icons.visibility_off : Icons.visibility,
+              size: 18,
             ),
-            actions: [
-              GlassActionButton(
-                onPressed: () => Navigator.of(dialogContext).pop(),
-                child: const Text('取消'),
-              ),
-              GlassActionButton(
-                onPressed: () =>
-                    Navigator.of(dialogContext).pop(controller.text),
-                variant: GlassActionVariant.prominent,
-                child: const Text('导入'),
-              ),
-            ],
+            onSuffixTap: () => setLocal(() => obscure = !obscure),
           ),
         ),
+        actions: [
+          GlassDialogAction(
+            label: '取消',
+            onPressed: () =>
+                Navigator.of(context, rootNavigator: true).pop(null),
+          ),
+          GlassDialogAction(
+            label: '导入',
+            isPrimary: true,
+            onPressed: () =>
+                Navigator.of(context, rootNavigator: true).pop(controller.text),
+          ),
+        ],
       );
     } finally {
       controller.dispose();
@@ -528,7 +545,8 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
   Future<void> _keepLocal() async {
     final confirmed = await _confirm(
       title: '用本机数据覆盖云端？',
-      body: '云端现在那一份会被替换成本机的数据，其他设备下次同步时会看到'
+      body:
+          '云端现在那一份会被替换成本机的数据，其他设备下次同步时会看到'
           '「云端被换过」并需要重新选择。\n\n'
           '本机的数据不会被动到，且替换前会自动在本地留一份快照。',
       confirmLabel: '确定用本机',
@@ -540,7 +558,8 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
   Future<void> _keepRemote() async {
     final confirmed = await _confirm(
       title: '用云端数据覆盖本机？',
-      body: '本机现在的学生、分组与评分记录会被云端那份替换掉，同步会随即关闭。\n\n'
+      body:
+          '本机现在的学生、分组与评分记录会被云端那份替换掉，同步会随即关闭。\n\n'
           '被替换的本机数据会存成「曾舍弃的数据库」，之后可以一键换回来。',
       confirmLabel: '确定用云端',
     );
@@ -555,7 +574,8 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
   Future<void> _merge() async {
     final confirmed = await _confirm(
       title: '把两端数据合并？',
-      body: '云端的和本机的数据会同时出现在这份库里。\n\n'
+      body:
+          '云端的和本机的数据会同时出现在这份库里。\n\n'
           '学生的身份按内部 uid 区分，不会串人；学号撞车时会自动给后来的一条'
           '换一个新学号；同一天有不同调休安排这类改不了号的冲突会留痕，'
           '在下面的「同步冲突」里能看到。',
@@ -573,8 +593,10 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
     try {
       final error = await action();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error ?? successText)),
+      showSettingsMessage(
+        context,
+        message: error ?? successText,
+        type: error == null ? GlassToastType.success : GlassToastType.error,
       );
       await _refreshConflictCount();
     } finally {
@@ -587,24 +609,13 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
     required String body,
     required String confirmLabel,
   }) async {
-    final result = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(title),
-        content: Text(body),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text(confirmLabel),
-          ),
-        ],
-      ),
+    final confirmed = await confirmSettings(
+      context,
+      title: title,
+      message: body,
+      confirmLabel: confirmLabel,
     );
-    return result == true && mounted;
+    return confirmed && mounted;
   }
 
   Future<void> _refreshDiscarded() async {
@@ -618,7 +629,8 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
   Future<void> _restoreDiscarded(File file) async {
     final confirmed = await _confirm(
       title: '换回这份数据？',
-      body: '当前库会被这份文件整库替换，同步会随即关闭——'
+      body:
+          '当前库会被这份文件整库替换，同步会随即关闭——'
           '因为这份数据与云端已经对应不上，需要你之后再手动开启并重新选择。\n\n'
           '当前库同样会先存档，不会丢。',
       confirmLabel: '确定换回',
@@ -635,10 +647,10 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
       await SyncService.instance.disable();
       await DatabaseHelper.instance.reloadAll();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(restored ? '已换回该份数据，同步已关闭' : '这份文件无法使用，已保持原数据'),
-        ),
+      showSettingsMessage(
+        context,
+        message: restored ? '已换回该份数据，同步已关闭' : '这份文件无法使用，已保持原数据',
+        type: restored ? GlassToastType.success : GlassToastType.error,
       );
       await _refreshDiscarded();
     } finally {
@@ -646,38 +658,28 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
     }
   }
 
-
   /// 跳到「同步冲突」分项（逐条处理在那一页，这里只是一个入口）。
   void _openConflicts() => SyncSettingsView.openConflicts?.call();
 
   Future<void> _restoreFromCloud() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('用云端数据覆盖本机？'),
-        content: const Text(
+    final confirmed = await confirmSettings(
+      context,
+      title: '用云端数据覆盖本机？',
+      message:
           '当前机器上的学生、分组与评分记录会被云端版本替换。\n\n'
           '执行前会自动在本机留一份完整快照，万一选错了可以再切回来。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('确定覆盖'),
-          ),
-        ],
-      ),
+      confirmLabel: '确定覆盖',
+      destructive: true,
     );
-    if (confirmed != true || !mounted) return;
+    if (!confirmed || !mounted) return;
     setState(() => _busy = true);
     try {
       final error = await SyncService.instance.restoreFromCloud();
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(error ?? '已用云端数据恢复')),
+      showSettingsMessage(
+        context,
+        message: error ?? '已用云端数据恢复',
+        type: error == null ? GlassToastType.success : GlassToastType.error,
       );
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -687,10 +689,7 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
   @override
   Widget build(BuildContext context) {
     if (_loading) {
-      return const Padding(
-        padding: EdgeInsets.all(32),
-        child: Center(child: CircularProgressIndicator()),
-      );
+      return const PageLoadingView(label: '正在读取同步设置…');
     }
     final state = SyncService.instance.state;
     return Column(
@@ -702,12 +701,16 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
           subtitle: '把本机的班级数据同步到自己的对象存储，多台机器共用同一份。',
         ),
         const SizedBox(height: 8),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          value: _enabled,
-          onChanged: _busy ? null : _toggleEnabled,
-          title: const Text('开启多端同步'),
-          subtitle: Text(state.summary),
+        SettingsGroupCard(
+          children: [
+            GlassSwitchTile(
+              secondary: const Icon(Icons.sync),
+              value: _enabled,
+              onChanged: _busy ? null : _toggleEnabled,
+              title: const Text('开启多端同步'),
+              subtitle: Text(state.summary),
+            ),
+          ],
         ),
         if (_enabled) ...[
           const SizedBox(height: 4),
@@ -718,9 +721,7 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
                     ? null
                     : () => SyncService.instance.syncNow(),
                 icon: const Icon(Icons.sync, size: 16),
-                label: Text(
-                  state.phase == SyncPhase.syncing ? '同步中…' : '立即同步',
-                ),
+                label: Text(state.phase == SyncPhase.syncing ? '同步中…' : '立即同步'),
               ),
               const SizedBox(width: 12),
               if (_configured)
@@ -806,150 +807,169 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
           ],
         ],
 
-        const Divider(height: 32),
+        const SizedBox(height: SettingsLayout.sectionSpacing),
 
         // ---- 第二块：配置（配好之后默认折叠，平时不占视线）----
         Row(
           children: [
             const SettingsSectionTitle(title: '存储配置'),
             const Spacer(),
-            TextButton(
-              onPressed: () => setState(() => _showAdvanced = !_showAdvanced),
-              child: Text(
-                _configured && !_showAdvanced ? '修改' : '收起',
+            GlassOnSolid(
+              child: GlassActionButton(
+                onPressed: () => setState(() => _showAdvanced = !_showAdvanced),
+                variant: GlassActionVariant.transparent,
+                height: 32,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                fontSize: 13,
+                child: Text(_configured && !_showAdvanced ? '修改' : '收起'),
               ),
             ),
           ],
         ),
         if (!_configured || _showAdvanced) ...[
           const SizedBox(height: 8),
-          GlassInput(
-            controller: _endpoint,
-            label: '服务端点',
-            hint: 'https://你的存储域名',
-          ),
-          const SizedBox(height: 12),
-          GlassInput(controller: _bucket, label: '存储桶', hint: 'bucket 名称'),
-          const SizedBox(height: 12),
-          GlassInput(
-            controller: _accessKey,
-            label: 'Access Key',
-            hint: '访问密钥 ID',
-          ),
-          const SizedBox(height: 12),
-          GlassInput(
-            controller: _secretKey,
-            label: 'Secret Key',
-            hint: '访问密钥',
-            obscureText: _obscureSecret,
-            suffixIcon: IconButton(
-              icon: Icon(
-                _obscureSecret ? Icons.visibility_off : Icons.visibility,
-                size: 18,
-              ),
-              onPressed: () => setState(() => _obscureSecret = !_obscureSecret),
-            ),
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: GlassInput(
-                  controller: _region,
-                  label: '区域',
-                  hint: 'auto / us-east-1',
+          SettingsPanelCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                GlassInput(
+                  controller: _endpoint,
+                  label: '服务端点',
+                  hint: 'https://你的存储域名',
                 ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: GlassInput(
-                  controller: _prefix,
-                  label: '路径前缀（可空）',
-                  hint: '留空即可',
+                const SizedBox(height: 12),
+                GlassInput(
+                  controller: _bucket,
+                  label: '存储桶',
+                  hint: 'bucket 名称',
                 ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            value: _pathStyle,
-            onChanged: (value) => setState(() => _pathStyle = value),
-            title: const Text('使用路径风格'),
-            subtitle: const Text('自建 / MinIO 一般要开；云厂商一般要关'),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              GlassActionButton.icon(
-                onPressed: _busy ? null : _test,
-                icon: const Icon(Icons.wifi_tethering, size: 16),
-                label: const Text('测试连接'),
-              ),
-              const SizedBox(width: 12),
-              GlassActionButton.icon(
-                onPressed: _busy ? null : () => _save(enable: !_configured),
-                icon: const Icon(Icons.save, size: 16),
-                label: Text(_configured ? '保存' : '保存并开启'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          // 凭据文件：换机 / 重装 / 给同事配同一台存储时不用手抄四个字段。
-          // 两个按钮并排放在配置区底部——它们是「配置的搬运」，不是日常操作。
-          Row(
-            children: [
-              GlassActionButton.icon(
-                onPressed: _busy ? null : _exportConfigFile,
-                icon: const Icon(Icons.ios_share, size: 16),
-                label: const Text('导出配置'),
-                tooltip: '把当前存储配置保存为文件（可加密）',
-              ),
-              const SizedBox(width: 12),
-              GlassActionButton.icon(
-                onPressed: _busy ? null : _importConfigFile,
-                icon: const Icon(Icons.file_download_outlined, size: 16),
-                label: const Text('导入配置'),
-                tooltip: '从配置文件一键填好并保存',
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          Text(
-            '配置文件里包含访问密钥：加密导出需要口令，口令丢了文件就打不开。',
-            style: TextStyle(
-              fontSize: SettingsLayout.hintFontSize,
-              color: Theme.of(context).hintColor,
-            ),
-          ),
-          if (_testResult != null) ...[
-            const SizedBox(height: 12),
-            Text(
-              _testResult!,
-              style: TextStyle(
-                fontSize: SettingsLayout.hintFontSize,
-                color: _testOk
-                    ? Theme.of(context).colorScheme.primary
-                    : Theme.of(context).colorScheme.error,
-              ),
-            ),
-          ],
-          const SizedBox(height: 8),
-          Text(
-            '密钥在这台机器上用 Windows 账户加密保存，换账户登录读不出来，也不会同步到其他机器。',
-            style: TextStyle(
-              fontSize: SettingsLayout.hintFontSize,
-              color: Theme.of(context).hintColor,
+                const SizedBox(height: 12),
+                GlassInput(
+                  controller: _accessKey,
+                  label: 'Access Key',
+                  hint: '访问密钥 ID',
+                ),
+                const SizedBox(height: 12),
+                GlassInput(
+                  controller: _secretKey,
+                  label: 'Secret Key',
+                  hint: '访问密钥',
+                  obscureText: _obscureSecret,
+                  suffixIcon: IconButton(
+                    icon: Icon(
+                      _obscureSecret ? Icons.visibility_off : Icons.visibility,
+                      size: 18,
+                    ),
+                    onPressed: () =>
+                        setState(() => _obscureSecret = !_obscureSecret),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: GlassInput(
+                        controller: _region,
+                        label: '区域',
+                        hint: 'auto / us-east-1',
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: GlassInput(
+                        controller: _prefix,
+                        label: '路径前缀（可空）',
+                        hint: '留空即可',
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                GlassSwitchTile(
+                  dense: true,
+                  value: _pathStyle,
+                  onChanged: (value) => setState(() => _pathStyle = value),
+                  title: const Text('使用路径风格'),
+                  subtitle: const Text('自建 / MinIO 一般要开；云厂商一般要关'),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    GlassActionButton.icon(
+                      onPressed: _busy ? null : _test,
+                      icon: const Icon(Icons.wifi_tethering, size: 16),
+                      label: const Text('测试连接'),
+                    ),
+                    const SizedBox(width: 12),
+                    GlassActionButton.icon(
+                      onPressed: _busy
+                          ? null
+                          : () => _save(enable: !_configured),
+                      icon: const Icon(Icons.save, size: 16),
+                      label: Text(_configured ? '保存' : '保存并开启'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                // 凭据文件：换机 / 重装 / 给同事配同一台存储时不用手抄四个字段。
+                // 两个按钮并排放在配置区底部——它们是「配置的搬运」，不是日常操作。
+                Row(
+                  children: [
+                    GlassActionButton.icon(
+                      onPressed: _busy ? null : _exportConfigFile,
+                      icon: const Icon(Icons.ios_share, size: 16),
+                      label: const Text('导出配置'),
+                      tooltip: '把当前存储配置保存为文件（可加密）',
+                    ),
+                    const SizedBox(width: 12),
+                    GlassActionButton.icon(
+                      onPressed: _busy ? null : _importConfigFile,
+                      icon: const Icon(Icons.file_download_outlined, size: 16),
+                      label: const Text('导入配置'),
+                      tooltip: '从配置文件一键填好并保存',
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '配置文件里包含访问密钥：加密导出需要口令，口令丢了文件就打不开。',
+                  style: TextStyle(
+                    fontSize: SettingsLayout.hintFontSize,
+                    color: Theme.of(context).hintColor,
+                  ),
+                ),
+                if (_testResult != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    _testResult!,
+                    style: TextStyle(
+                      fontSize: SettingsLayout.hintFontSize,
+                      color: _testOk
+                          ? Theme.of(context).colorScheme.primary
+                          : Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 8),
+                Text(
+                  '密钥在这台机器上用 Windows 账户加密保存，换账户登录读不出来，也不会同步到其他机器。',
+                  style: TextStyle(
+                    fontSize: SettingsLayout.hintFontSize,
+                    color: Theme.of(context).hintColor,
+                  ),
+                ),
+              ],
             ),
           ),
         ],
 
         // ---- 曾舍弃的数据库：选了「仅保留云端」之后的那份本机数据 ----
         if (_discarded.isNotEmpty) ...[
-          const Divider(height: 32),
+          const SizedBox(height: SettingsLayout.sectionSpacing),
           const SettingsSectionTitle(
             title: '曾舍弃的数据库',
-            subtitle: '在多端同步里选择「仅保留云端」时，原来的本机数据被存成了下面这些文件。'
+            subtitle:
+                '在多端同步里选择「仅保留云端」时，原来的本机数据被存成了下面这些文件。'
                 '点一下即可整库换回，换回后同步会自动关闭。',
           ),
           const SizedBox(height: 8),
@@ -972,9 +992,15 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
                       ),
                     ),
                   ),
-                  TextButton(
-                    onPressed: _busy ? null : () => _restoreDiscarded(file),
-                    child: const Text('换回这一份'),
+                  GlassOnSolid(
+                    child: GlassActionButton(
+                      onPressed: _busy ? null : () => _restoreDiscarded(file),
+                      variant: GlassActionVariant.transparent,
+                      height: 30,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      fontSize: 13,
+                      child: const Text('换回这一份'),
+                    ),
                   ),
                 ],
               ),
@@ -987,10 +1013,11 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
         // 用户既看不到是哪几条，也没法确认自己到底失去了什么，更没法把它
         // 处理掉。现在给一个真的入口——逐条看差在哪、逐条选保留哪一端。
         if (_conflictCount > 0) ...[
-          const Divider(height: 32),
+          const SizedBox(height: SettingsLayout.sectionSpacing),
           SettingsSectionTitle(
             title: '同步冲突',
-            subtitle: '两端都改过同一条内容时，机器不能替你判断哪份是对的，'
+            subtitle:
+                '两端都改过同一条内容时，机器不能替你判断哪份是对的，'
                 '所以先保留本机并留在这里等你处理。',
           ),
           const SizedBox(height: 8),

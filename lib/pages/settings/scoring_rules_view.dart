@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:provider/provider.dart';
 import '../../providers/score_provider.dart';
 import '../../widgets/glass_buttons.dart';
@@ -6,6 +7,7 @@ import '../../widgets/glass_controls.dart';
 import '../../widgets/glass_inputs.dart';
 import '../../widgets/loading_state.dart';
 import 'settings_common.dart';
+import 'settings_glass.dart';
 
 /// 计分规则设置分项（无卡片，可嵌入 SettingsHubPage）：
 /// 学生初始分、小组初始分、小组总分计算方式、允许分值范围、快速评分。
@@ -69,38 +71,30 @@ class _ScoringRulesViewState extends State<ScoringRulesView> {
         double.tryParse(_groupInitialController.text.trim()) ?? 0.0;
     // 每个 setter 都会写设置项并（节流后）整库备份；两次调用在数据量大时
     // 合起来有可感知的耗时，用忙碌遮罩盖住这段等待。
-    await runBusy(
-      context,
-      () async {
-        await p.setStudentInitialScore(studentVal);
-        await p.setGroupInitialScore(groupVal);
-      },
-      message: '正在保存初始分…',
-    );
+    await runBusy(context, () async {
+      await p.setStudentInitialScore(studentVal);
+      await p.setGroupInitialScore(groupVal);
+    }, message: '正在保存初始分…');
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('初始分已保存'), duration: Duration(seconds: 2)),
-    );
+    showSettingsMessage(context, message: '初始分已保存');
   }
 
   Future<void> _saveScoreRange() async {
     final minVal = double.tryParse(_rangeMinController.text.trim());
     final maxVal = double.tryParse(_rangeMaxController.text.trim());
     if (minVal == null || maxVal == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('请输入有效的数值'),
-          duration: Duration(seconds: 2),
-        ),
+      showSettingsMessage(
+        context,
+        message: '请输入有效的数值',
+        type: GlassToastType.warning,
       );
       return;
     }
     if (minVal > maxVal) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('下限 n1 不能大于上限 n2'),
-          duration: Duration(seconds: 2),
-        ),
+      showSettingsMessage(
+        context,
+        message: '下限 n1 不能大于上限 n2',
+        type: GlassToastType.warning,
       );
       return;
     }
@@ -110,9 +104,7 @@ class _ScoringRulesViewState extends State<ScoringRulesView> {
       message: '正在保存分值范围…',
     );
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('分值范围已保存'), duration: Duration(seconds: 2)),
-    );
+    showSettingsMessage(context, message: '分值范围已保存');
   }
 
   @override
@@ -169,10 +161,8 @@ class _ScoringRulesViewState extends State<ScoringRulesView> {
         ),
 
         const SizedBox(height: SettingsLayout.sectionSpacing),
-        const Divider(height: 1),
 
         // ---- 小组总分计算方式 ----
-        const SizedBox(height: SettingsLayout.sectionSpacing),
         const SettingsSectionTitle(title: '小组总分计算方式'),
         const SizedBox(height: 12),
         SizedBox(
@@ -202,13 +192,11 @@ class _ScoringRulesViewState extends State<ScoringRulesView> {
           ),
         ),
         const SizedBox(height: 16),
-        Container(
+        GlassContainer.card(
           width: double.infinity,
           padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            color: Theme.of(context).colorScheme.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(8),
-          ),
+          surfaceStyle: GlassSurfaceStyle.solid,
+          shape: const LiquidRoundedSuperellipse(borderRadius: 14),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -222,10 +210,8 @@ class _ScoringRulesViewState extends State<ScoringRulesView> {
         ),
 
         const SizedBox(height: SettingsLayout.sectionSpacing),
-        const Divider(height: 1),
 
         // ---- 允许分值范围 ----
-        const SizedBox(height: SettingsLayout.sectionSpacing),
         const SettingsSectionTitle(
           title: '允许分值范围',
           subtitle: '限制新的评分只能使用指定范围内的分值，对所有学生/小组生效。',
@@ -312,70 +298,71 @@ class _ScoringRulesViewState extends State<ScoringRulesView> {
         ],
 
         const SizedBox(height: SettingsLayout.sectionSpacing),
-        const Divider(height: 1),
 
         // ---- 快速评分 ----
-        const SizedBox(height: SettingsLayout.sectionSpacing),
         const SettingsSectionTitle(title: '快速评分'),
         const SizedBox(height: 8),
-        GlassSwitchTile(
-          secondary: Icon(
-            Icons.bolt,
-            color: p.defaultQuickScoring
-                ? Colors.green.shade700
-                : Colors.grey.shade600,
-          ),
-          title: const Text('默认使用快速评分'),
-          subtitle: const Text('开启后，进入「评分」标签页时将默认切换到快速评分模式（默认关闭）。'),
-          value: p.defaultQuickScoring,
-          onChanged: (value) =>
-              context.read<ScoreProvider>().setDefaultQuickScoring(value),
-          contentPadding: EdgeInsets.zero,
+        SettingsGroupCard(
+          children: [
+            GlassSwitchTile(
+              secondary: Icon(
+                Icons.bolt,
+                color: p.defaultQuickScoring
+                    ? Colors.green.shade700
+                    : Colors.grey.shade600,
+              ),
+              title: const Text('默认使用快速评分'),
+              subtitle: const Text('开启后，进入「评分」标签页时将默认切换到快速评分模式（默认关闭）。'),
+              value: p.defaultQuickScoring,
+              onChanged: (value) =>
+                  context.read<ScoreProvider>().setDefaultQuickScoring(value),
+            ),
+          ],
         ),
         // ---- 统计报表 ----
-        const SizedBox(height: SettingsLayout.sectionSpacing),
-        const Divider(height: 1),
         const SizedBox(height: SettingsLayout.sectionSpacing),
         const SettingsSectionTitle(
           title: '统计报表',
           subtitle: '控制统计报表中学生榜与小组榜的名次显示方式。',
         ),
         const SizedBox(height: 8),
-        GlassSwitchTile(
-          secondary: Icon(
-            Icons.merge_type,
-            color: p.mergeSameRank
-                ? Colors.green.shade700
-                : Colors.grey.shade600,
-          ),
-          title: const Text('同名次合并显示'),
-          subtitle: const Text(
-            '开启后，总分相同的对象显示为同一名次（如 100、100、99 → 第1、第1、第2名），'
-            '并列名次合并为一个名次块、不同名次之间留出间隔；'
-            '关闭后名次仍然并列，但每行独立成块、等距排列（默认开启）。',
-          ),
-          value: p.mergeSameRank,
-          onChanged: (value) =>
-              context.read<ScoreProvider>().setMergeSameRank(value),
-          contentPadding: EdgeInsets.zero,
-        ),
-        GlassSwitchTile(
-          secondary: Icon(
-            Icons.format_list_numbered,
-            color: p.competitionRanking
-                ? Colors.green.shade700
-                : Colors.grey.shade600,
-          ),
-          title: const Text('并列名次按实际位置跳号'),
-          subtitle: const Text(
-            '开启（默认）后，并列名次占用实际排名位置'
-            '（100、99、99、98 → 第1、第2、第2、第4名）；'
-            '关闭后采用紧凑编号（100、99、99、98 → 第1、第2、第2、第3名）。',
-          ),
-          value: p.competitionRanking,
-          onChanged: (value) =>
-              context.read<ScoreProvider>().setCompetitionRanking(value),
-          contentPadding: EdgeInsets.zero,
+        SettingsGroupCard(
+          children: [
+            GlassSwitchTile(
+              secondary: Icon(
+                Icons.merge_type,
+                color: p.mergeSameRank
+                    ? Colors.green.shade700
+                    : Colors.grey.shade600,
+              ),
+              title: const Text('同名次合并显示'),
+              subtitle: const Text(
+                '开启后，总分相同的对象显示为同一名次（如 100、100、99 → 第1、第1、第2名），'
+                '并列名次合并为一个名次块、不同名次之间留出间隔；'
+                '关闭后名次仍然并列，但每行独立成块、等距排列（默认开启）。',
+              ),
+              value: p.mergeSameRank,
+              onChanged: (value) =>
+                  context.read<ScoreProvider>().setMergeSameRank(value),
+            ),
+            GlassSwitchTile(
+              secondary: Icon(
+                Icons.format_list_numbered,
+                color: p.competitionRanking
+                    ? Colors.green.shade700
+                    : Colors.grey.shade600,
+              ),
+              title: const Text('并列名次按实际位置跳号'),
+              subtitle: const Text(
+                '开启（默认）后，并列名次占用实际排名位置'
+                '（100、99、99、98 → 第1、第2、第2、第4名）；'
+                '关闭后采用紧凑编号（100、99、99、98 → 第1、第2、第2、第3名）。',
+              ),
+              value: p.competitionRanking,
+              onChanged: (value) =>
+                  context.read<ScoreProvider>().setCompetitionRanking(value),
+            ),
+          ],
         ),
       ],
     );

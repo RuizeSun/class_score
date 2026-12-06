@@ -3,8 +3,21 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import 'glass_buttons.dart';
 
-/// 下拉菜单浮层的玻璃参数：比按钮略厚、略亮，保证选项可读。
-const LiquidGlassSettings _menuGlassSettings = LiquidGlassSettings(
+/// 所有「浮层」（下拉面板、溢出菜单、导入菜单）共用的玻璃参数。
+///
+/// 浮层是真压在页面内容之上的独立表面，允许 `blur > 0`——这是成排控件（见
+/// [denseGlassButtonSettings]）明令禁止、而浮层明确允许的例外：一屏最多同时
+/// 存在一个浮层，多一层全窗口 BackdropFilter 不构成低配机负担，换来的是
+/// 「选项浮在模糊的页面之上」这种 iOS 26 的层次感。
+///
+/// `shadowElevation: 0.8` 是这块面板唯一的光源：它经 `GlassShadow.scaled()`
+/// 换算成 6% 黑 / blur 8 / offset (0,2) + 2% 黑 / blur 2 / offset (0,1) 的两层
+/// 柔和投影，并被反向裁掉内侧——所以只有玻璃外沿带影，不在面板底下留深色矩形。
+///
+/// 注意：下拉框（[GlassDropdownField]）用的仍是 Material 的 `MenuAnchor` 承载
+/// 面板（用户要求「回滚下拉框的改动」，不要改回去），所以它的阴影由
+/// `MenuStyle` 显式置空后再由这块玻璃自己画。
+const LiquidGlassSettings overlayGlassSettings = LiquidGlassSettings(
   glassColor: Color(0x47FFFFFF),
   thickness: 24,
   blur: 16,
@@ -36,6 +49,11 @@ const LiquidGlassSettings _fieldGlassSettings = LiquidGlassSettings(
   shadowElevation: 0,
   shadow: [],
 );
+
+/// [fieldGlassSettingsForTest] 的只读出口：回归测试要断言「成排控件不许开
+/// 模糊」，把它包成 getter 比在测试里复制一份数值可靠。
+@visibleForTesting
+LiquidGlassSettings get fieldGlassSettingsForTest => _fieldGlassSettings;
 
 /// 液态玻璃复选框（对应 `Checkbox`）。
 class GlassCheckbox extends StatelessWidget {
@@ -117,6 +135,124 @@ class GlassRadio extends StatelessWidget {
   }
 }
 
+/// 开关 / 复选 / 单选三种行控件的共用骨架。
+///
+/// 以前这三个 `*Tile` 内部各自返回一个 Material `ListTile`：点击有水波纹、
+/// 选中背景走 `defaultTileColor`、禁用靠 `enabled` 调灰度——这些都是 Material 3
+/// 的 affordance，放在整片玻璃界面里很扎眼（用户原话：「仍大面积使用 Material 3
+/// 的设计风格」）。这里换成同一套手写行布局：`Row` + `GestureDetector` +
+/// `DefaultTextStyle`，语义交给 `Semantics`，禁用态用透明度表达。
+///
+/// 标题/副标题的样式与 [GlassListTile] 对齐（15/12.5、副标题 65% 不透明度），
+/// 两类行混排时字重与行高才一致。
+class _GlassControlRow extends StatelessWidget {
+  const _GlassControlRow({
+    required this.title,
+    this.subtitle,
+    this.leading,
+    this.contentPadding,
+    this.dense = false,
+    this.enabled = true,
+    this.onTap,
+    this.trailing,
+    this.toggled,
+    this.checked,
+    this.inMutuallyExclusiveGroup,
+    this.semanticLabel,
+  });
+
+  final Widget title;
+  final Widget? subtitle;
+
+  /// 行首配件，原样渲染（图标或玻璃控件本身，由调用方决定尺寸与颜色）。
+  final Widget? leading;
+
+  final EdgeInsetsGeometry? contentPadding;
+  final bool dense;
+  final bool enabled;
+  final VoidCallback? onTap;
+  final Widget? trailing;
+
+  /// 无障碍三选一：开关（`toggled`）、复选（`checked`）、单选
+  /// （`checked` + `inMutuallyExclusiveGroup`）。
+  final bool? toggled;
+  final bool? checked;
+  final bool? inMutuallyExclusiveGroup;
+  final String? semanticLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+
+    // 默认水平内边距与 GlassListTile 的 contentPadding 一致（16），
+    // 这样同一张分组卡片里「开关行」与「普通行」的左边缘能对齐。
+    final padding =
+        contentPadding ??
+        EdgeInsets.symmetric(horizontal: 16, vertical: dense ? 8 : 12);
+
+    // 字重 / 字号与 GlassListTile 对齐：15 w500 标题、12.5 65% 副标题。
+    final baseStyle = TextStyle(
+      fontSize: dense ? 14 : 15,
+      fontWeight: FontWeight.w500,
+      color: scheme.onSurface,
+    );
+
+    Widget row = Padding(
+      padding: padding,
+      child: Row(
+        children: [
+          if (leading != null) ...[leading!, const SizedBox(width: 12)],
+          Expanded(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                DefaultTextStyle(
+                  style: DefaultTextStyle.of(context).style.merge(baseStyle),
+                  child: title,
+                ),
+                if (subtitle != null) ...[
+                  const SizedBox(height: 2),
+                  DefaultTextStyle(
+                    style: DefaultTextStyle.of(context).style.merge(
+                      baseStyle.copyWith(
+                        fontSize: dense ? 12 : 12.5,
+                        fontWeight: FontWeight.w400,
+                        color: scheme.onSurface.withValues(alpha: 0.65),
+                      ),
+                    ),
+                    child: subtitle!,
+                  ),
+                ],
+              ],
+            ),
+          ),
+          ?trailing,
+        ],
+      ),
+    );
+
+    if (!enabled) row = Opacity(opacity: 0.5, child: row);
+
+    return Semantics(
+      container: true,
+      enabled: enabled,
+      toggled: toggled,
+      checked: checked,
+      inMutuallyExclusiveGroup: inMutuallyExclusiveGroup,
+      label: semanticLabel,
+      child: GestureDetector(
+        // 只旁听点击、不画水波纹：`excludeFromSemantics` 让上面这层 Semantics
+        // 成为唯一的语义节点，读屏不会读到两个「开关」。
+        behavior: HitTestBehavior.opaque,
+        excludeFromSemantics: true,
+        onTap: enabled ? onTap : null,
+        child: row,
+      ),
+    );
+  }
+}
+
 /// 用玻璃开关替代 `SwitchListTile`。
 class GlassSwitchTile extends StatelessWidget {
   const GlassSwitchTile({
@@ -141,21 +277,24 @@ class GlassSwitchTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final enabled = onChanged != null;
-    return ListTile(
+    final scheme = Theme.of(context).colorScheme;
+    return _GlassControlRow(
       dense: dense,
       contentPadding: contentPadding,
       leading: secondary,
       title: title,
       subtitle: subtitle,
       enabled: enabled,
-      onTap: enabled ? () => onChanged!(!value) : null,
-      trailing: GlassSwitch(
-        value: value,
-        onChanged: onChanged,
-        activeColor: Theme.of(
-          context,
-        ).colorScheme.primary.withValues(alpha: 0.55),
-        inactiveColor: Colors.black.withValues(alpha: 0.10),
+      toggled: value,
+      onTap: () => onChanged!(!value),
+      trailing: Padding(
+        padding: const EdgeInsets.only(left: 12),
+        child: GlassSwitch(
+          value: value,
+          onChanged: onChanged,
+          activeColor: scheme.primary.withValues(alpha: 0.55),
+          inactiveColor: Colors.black.withValues(alpha: 0.10),
+        ),
       ),
     );
   }
@@ -185,18 +324,16 @@ class GlassCheckboxTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final enabled = onChanged != null;
-    return ListTile(
+    return _GlassControlRow(
       dense: dense,
       contentPadding: contentPadding,
-      leading: GlassCheckbox(
-        value: value,
-        onChanged: onChanged,
-        semanticLabel: checkedSemanticLabel,
-      ),
+      leading: GlassCheckbox(value: value, onChanged: onChanged),
       title: title,
       subtitle: subtitle,
       enabled: enabled,
-      onTap: enabled ? () => onChanged!(!value) : null,
+      checked: value,
+      semanticLabel: checkedSemanticLabel,
+      onTap: () => onChanged!(!value),
     );
   }
 }
@@ -225,17 +362,16 @@ class GlassRadioTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final enabled = onTap != null;
-    return ListTile(
+    return _GlassControlRow(
       dense: dense,
       contentPadding: contentPadding,
-      leading: GlassRadio(
-        selected: selected,
-        onTap: onTap,
-        semanticLabel: semanticLabel,
-      ),
+      leading: GlassRadio(selected: selected, onTap: onTap),
       title: title,
       subtitle: subtitle,
       enabled: enabled,
+      checked: selected,
+      inMutuallyExclusiveGroup: true,
+      semanticLabel: semanticLabel,
       onTap: onTap,
     );
   }
@@ -566,7 +702,7 @@ class _GlassDropdownFieldState<T> extends State<GlassDropdownField<T>> {
         padding: const EdgeInsets.all(6),
         shape: LiquidRoundedSuperellipse(borderRadius: widget.menuRadius),
         useOwnLayer: true,
-        settings: _menuGlassSettings,
+        settings: overlayGlassSettings,
         child: ConstrainedBox(
           constraints: BoxConstraints(maxHeight: widget.menuMaxHeight),
           child: Material(

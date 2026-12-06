@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:provider/provider.dart';
 import '../../providers/group_provider.dart';
 import '../../providers/student_provider.dart';
@@ -18,6 +19,7 @@ import 'ai_provider_settings.dart';
 import 'sync_conflict_view.dart';
 import 'sync_settings_view.dart';
 import 'settings_common.dart';
+import 'settings_glass.dart';
 import '../../widgets/glass_buttons.dart';
 import '../../widgets/motion.dart';
 import '../../models/group.dart';
@@ -78,71 +80,147 @@ class _SettingsHubPageState extends State<SettingsHubPage>
   @override
   Widget build(BuildContext context) {
     super.build(context);
+    final scheme = Theme.of(context).colorScheme;
     return LayoutBuilder(
       builder: (context, constraints) {
         final isWide = constraints.maxWidth >= _breakpoint;
         final sidebar = _buildSidebar(isWide);
 
+        // 没有 AppBar：Material 的 AppBar 会自带 surfaceTint 染色与 Material
+        // 阴影排版，跟整页玻璃不是一个语言；标题本来就由 SettingsSectionScaffold
+        // 的页头给出，AppBar 只是重复一遍。窄屏需要的「打开侧边栏」入口改成
+        // 一条自制玻璃栏（见下面的 Row）。
         return Scaffold(
-          appBar: AppBar(
-            title: Text(_titleOf(_current)),
-            leading: isWide
-                ? null
-                : Builder(
-                    builder: (ctx) => GlassIconAction(
-                      icon: const Icon(Icons.menu),
-                      tooltip: '打开设置菜单',
-                      size: 40,
-                      onPressed: () => Scaffold.of(ctx).openDrawer(),
-                    ),
-                  ),
-          ),
+          // iOS grouped 背景：浅色 #F2F2F7 / 深色纯黑。实心白卡要压在浅灰上
+          // 才看得出「分组」，压在白 surface 上就糊成一片。
+          backgroundColor: scheme.brightness == Brightness.dark
+              ? const Color(0xFF000000)
+              : const Color(0xFFF2F2F7),
           drawer: isWide ? null : Drawer(child: sidebar),
-          body: isWide
-              ? Row(
-                  children: [
-                    sidebar,
-                    const VerticalDivider(width: 1),
-                    Expanded(child: _buildContent(context)),
-                  ],
-                )
-              : _buildContent(context),
+          body: Column(
+            children: [
+              if (!isWide) _buildCompactHeader(),
+              Expanded(
+                child: isWide
+                    ? Row(
+                        children: [
+                          sidebar,
+                          const GlassDivider.vertical(),
+                          Expanded(child: _buildContent(context)),
+                        ],
+                      )
+                    : _buildContent(context),
+              ),
+            ],
+          ),
         );
       },
     );
   }
 
+  /// 窄屏顶部：玻璃菜单栏 + 当前分项名。
+  ///
+  /// `Scaffold.drawer` 本身保留（它是路由骨架，不是内容表面）；这里只是把
+  /// 「打开菜单」的入口和标题做成一条玻璃条。
+  Widget _buildCompactHeader() {
+    final scheme = Theme.of(context).colorScheme;
+    return GlassContainer(
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      shape: LiquidRoundedSuperellipse(borderRadius: 18),
+      useOwnLayer: true,
+      settings: denseGlassButtonSettings,
+      child: Row(
+        children: [
+          Builder(
+            builder: (ctx) => GlassIconAction(
+              icon: const Icon(Icons.menu, size: 20),
+              tooltip: '打开设置菜单',
+              size: 36,
+              onPressed: () => Scaffold.of(ctx).openDrawer(),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              _titleOf(_current),
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurface,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildSidebar(bool isWide) {
+    final scheme = Theme.of(context).colorScheme;
+
     Widget item(IconData icon, String text, SettingsSection section) {
-      return ListTile(
+      final selected = _current == section;
+      final row = GlassListTile(
         leading: Icon(icon),
         title: Text(text),
-        selected: _current == section,
+        leadingIconColor: selected ? scheme.primary : null,
+        titleStyle: selected
+            ? TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: scheme.primary,
+              )
+            : null,
         onTap: () {
           setState(() => _current = section);
           if (!isWide && mounted) Navigator.of(context).pop();
         },
+      );
+      if (!selected) return row;
+      // GlassListTile.isSelected 只在编辑模式下才画高亮，所以选中态自己补一层
+      // 胶囊底色——侧边栏的「当前在哪一项」必须一眼看出来。
+      return Container(
+        margin: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+        decoration: BoxDecoration(
+          color: scheme.primary.withValues(alpha: 0.12),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: row,
       );
     }
 
     return SizedBox(
       width: _sidebarWidth,
       child: ListView(
+        padding: const EdgeInsets.fromLTRB(8, 12, 8, 12),
         children: [
-          item(Icons.palette, '个性化', SettingsSection.personalization),
-          const Divider(),
-          item(Icons.group, '分组管理', SettingsSection.group),
-          item(Icons.person, '学生管理', SettingsSection.student),
-          item(Icons.list_alt, '预设评分项', SettingsSection.scoreItems),
-          item(Icons.rule, '计分规则', SettingsSection.scoringRules),
-          item(Icons.calendar_month, '课程表管理', SettingsSection.courseSchedule),
-          item(Icons.desktop_windows, '桌面课表', SettingsSection.desktopSchedule),
-          item(Icons.calendar_today, '评分周期', SettingsSection.period),
-          item(Icons.usb, '物理密钥管理', SettingsSection.usbKey),
-          item(Icons.smart_toy_outlined, 'AI 服务商', SettingsSection.aiProvider),
-          item(Icons.cloud_sync, '多端同步', SettingsSection.sync),
-          const Divider(),
-          item(Icons.settings, '系统设置', SettingsSection.system),
+          SettingsGroupCard(
+            children: [
+              item(Icons.palette, '个性化', SettingsSection.personalization),
+            ],
+          ),
+          SettingsGroupCard(
+            header: '数据',
+            children: [
+              item(Icons.group, '分组管理', SettingsSection.group),
+              item(Icons.person, '学生管理', SettingsSection.student),
+              item(Icons.list_alt, '预设评分项', SettingsSection.scoreItems),
+              item(Icons.rule, '计分规则', SettingsSection.scoringRules),
+              item(Icons.calendar_month, '课程表管理', SettingsSection.courseSchedule),
+              item(Icons.desktop_windows, '桌面课表', SettingsSection.desktopSchedule),
+              item(Icons.calendar_today, '评分周期', SettingsSection.period),
+            ],
+          ),
+          SettingsGroupCard(
+            header: '系统',
+            children: [
+              item(Icons.usb, '物理密钥管理', SettingsSection.usbKey),
+              item(Icons.smart_toy_outlined, 'AI 服务商', SettingsSection.aiProvider),
+              item(Icons.cloud_sync, '多端同步', SettingsSection.sync),
+              item(Icons.settings, '系统设置', SettingsSection.system),
+            ],
+          ),
         ],
       ),
     );

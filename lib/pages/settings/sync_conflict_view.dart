@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../../services/sync/sync_conflict.dart';
 import '../../services/sync/sync_repository.dart';
 import '../../widgets/glass_buttons.dart';
+import '../../widgets/loading_state.dart';
 import 'settings_common.dart';
+import 'settings_glass.dart';
 
 /// 同步冲突：逐条看、逐条选。
 ///
@@ -58,13 +61,13 @@ class _SyncConflictViewState extends State<SyncConflictView> {
       );
       if (!mounted) return;
       if (error != null) {
-        ScaffoldMessenger.of(
+        showSettingsMessage(
           context,
-        ).showSnackBar(SnackBar(content: Text(error)));
-      } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text(_doneText(choice))),
+          message: error,
+          type: GlassToastType.error,
         );
+      } else {
+        showSettingsMessage(context, message: _doneText(choice));
         // 处理冲突可能改了业务表，让界面重新读一遍。
         SyncServiceReloadHook.notify();
       }
@@ -86,28 +89,15 @@ class _SyncConflictViewState extends State<SyncConflictView> {
   }
 
   Future<void> _dismissAll() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('全部忽略这些冲突？'),
-        content: const Text(
-          '只是不再提醒，本机的内容维持现状。\n\n'
+    final confirmed = await confirmSettings(
+      context,
+      title: '全部忽略这些冲突？',
+      message: '只是不再提醒，本机的内容维持现状。\n\n'
           '如果你还没看过它们，建议先逐条看一遍——这些条目里可能有'
           '你刚改过、但被另一端覆盖的东西。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('全部忽略'),
-          ),
-        ],
-      ),
+      confirmLabel: '全部忽略',
     );
-    if (confirmed != true || !mounted) return;
+    if (!confirmed || !mounted) return;
     setState(() => _busy = true);
     try {
       await SyncRepository.instance.clearConflicts();
@@ -120,7 +110,7 @@ class _SyncConflictViewState extends State<SyncConflictView> {
   @override
   Widget build(BuildContext context) {
     if (_loading) {
-      return const Center(child: CircularProgressIndicator());
+      return const PageLoadingView(label: '正在读取同步冲突…');
     }
     if (_error != null) {
       return Center(
@@ -247,12 +237,10 @@ class _ConflictCardState extends State<_ConflictCard> {
     );
     final diffs = _diffs;
 
-    return Container(
+    return GlassContainer.card(
       padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: scheme.outlineVariant.withValues(alpha: 0.5)),
-      ),
+      surfaceStyle: GlassSurfaceStyle.solid,
+      shape: const LiquidRoundedSuperellipse(borderRadius: 16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -267,18 +255,17 @@ class _ConflictCardState extends State<_ConflictCard> {
                 ),
               ),
               if (entry.isSkipped)
-                Container(
+                GlassContainer.card(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 6,
                     vertical: 2,
                   ),
-                  decoration: BoxDecoration(
-                    color: scheme.errorContainer.withValues(alpha: 0.5),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
+                  surfaceStyle: GlassSurfaceStyle.solid,
+                  shape: const LiquidRoundedSuperellipse(borderRadius: 8),
+                  color: scheme.error.withValues(alpha: 0.12),
                   child: Text(
                     '未能自动落库',
-                    style: TextStyle(fontSize: 11, color: scheme.onErrorContainer),
+                    style: TextStyle(fontSize: 11, color: scheme.error),
                   ),
                 ),
             ],
@@ -300,7 +287,8 @@ class _ConflictCardState extends State<_ConflictCard> {
           ),
           if (diffs != null && diffs.isNotEmpty) ...[
             const SizedBox(height: 8),
-            InkWell(
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
               onTap: () => setState(() => _expanded = !_expanded),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
@@ -324,38 +312,42 @@ class _ConflictCardState extends State<_ConflictCard> {
             ],
           ],
           const SizedBox(height: 10),
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: [
-              GlassActionButton(
-                onPressed: widget.busy
-                    ? null
-                    : () => widget.onResolve(ConflictResolution.keepLocal),
-                child: const Text('保留本机'),
-              ),
-              GlassActionButton(
-                onPressed: widget.busy
-                    ? null
-                    : () => widget.onResolve(ConflictResolution.keepRemote),
-                child: Text(entry.remoteIsDelete ? '跟随云端删除' : '采用云端'),
-              ),
-              // 「保留两份」只在有内容可复制时出现：一边是删除时没有第二份可留，
-              // 摆一个必然失败的按钮比不摆更糟。
-              if (entry.localRow != null && !entry.remoteIsDelete)
+          // 卡片本身是 solid（实心白），按钮必须重新声明成 glass，
+          // 否则 GlassButton 会退化成纯色填充并在 debug 下报警。
+          GlassOnSolid(
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
                 GlassActionButton(
                   onPressed: widget.busy
                       ? null
-                      : () => widget.onResolve(ConflictResolution.keepBoth),
-                  child: const Text('两份都留'),
+                      : () => widget.onResolve(ConflictResolution.keepLocal),
+                  child: const Text('保留本机'),
                 ),
-              GlassActionButton(
-                onPressed: widget.busy ? null : () => widget.onResolve(
-                  ConflictResolution.keepLocal,
+                GlassActionButton(
+                  onPressed: widget.busy
+                      ? null
+                      : () => widget.onResolve(ConflictResolution.keepRemote),
+                  child: Text(entry.remoteIsDelete ? '跟随云端删除' : '采用云端'),
                 ),
-                child: const Text('先放着'),
-              ),
-            ],
+                // 「保留两份」只在有内容可复制时出现：一边是删除时没有第二份可留，
+                // 摆一个必然失败的按钮比不摆更糟。
+                if (entry.localRow != null && !entry.remoteIsDelete)
+                  GlassActionButton(
+                    onPressed: widget.busy
+                        ? null
+                        : () => widget.onResolve(ConflictResolution.keepBoth),
+                    child: const Text('两份都留'),
+                  ),
+                GlassActionButton(
+                  onPressed: widget.busy
+                      ? null
+                      : () => widget.onResolve(ConflictResolution.keepLocal),
+                  child: const Text('先放着'),
+                ),
+              ],
+            ),
           ),
         ],
       ),
