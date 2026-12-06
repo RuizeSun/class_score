@@ -15,6 +15,10 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 const _snapshot =
     r'D:\Code\class_score-sync-backup\2026-12-04\class_score-sync\class_score\snapshots\2a652e9c--mx8huj3i46befh.db';
 
+/// 样本库是本机的真实快照，换机器 / CI 上没有这份文件时**跳过**，
+/// 而不是让整套测试红掉（更完整的实测见 test/upgrade_path_test.dart）。
+final _hasSnapshot = File(_snapshot).existsSync();
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
@@ -82,5 +86,5 @@ void main() {
       'include_in_group_total': 1,
     });
     expect(await SyncRepository.instance.pendingCount(), 1);
-  });
+  }, skip: _hasSnapshot ? false : '本机没有真实 v11 样本库');
 }

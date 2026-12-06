@@ -489,6 +489,27 @@ class DatabaseHelper {
         }
       }
     }
+    // **加列失败必须让整次迁移失败**：否则库里没有这列、版本却已经升到 12，
+    // 之后每条引用该列的 SQL 都会报 "no such column" —— 升级「成功」了，
+    // 功能却是坏的，而且用户毫无察觉（直到同步时才炸）。
+    //
+    // 抛出去之后：sqflite 把 onUpgrade 整体包在事务里 → 异常 → 事务回滚 →
+    // 库停在旧版原样（连半截列都不会留），启动页提示失败；用户修掉原因
+    // （磁盘满 / 文件只读 / 被占用）后下次启动重新升级即可。
+    //
+    // 这也是「迁移失败绝不做破坏性操作」的实现：这里只抛错，不改名、不换库。
+    for (final entry in added.entries) {
+      final info = await db.rawQuery('PRAGMA table_info("${entry.key}")');
+      final names = info.map((row) => row['name'] as String).toSet();
+      for (final column in entry.value) {
+        if (!names.contains(column)) {
+          throw StateError(
+            '数据库迁移失败：${entry.key} 缺少新列 $column（库版本保持不变，'
+            '请检查磁盘空间/文件权限后重新启动应用）',
+          );
+        }
+      }
+    }
   }
 
   /// 仅供测试：重跑一次 v12 迁移，验证它幂等。
