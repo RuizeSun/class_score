@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../../services/ai_roster_service.dart';
+import '../../theme/app_theme.dart';
 import '../../widgets/glass_buttons.dart';
 import '../../widgets/glass_controls.dart';
 import '../../widgets/glass_inputs.dart';
@@ -18,9 +19,7 @@ class AiProviderSettingsPage extends StatelessWidget {
     return Scaffold(
       // 不用 AppBar：它是 Material 的（surfaceTint 染色 + Material 阴影），
       // 和整页玻璃不是一个语言。顶栏改成一块玻璃条 + 返回键。
-      backgroundColor: scheme.brightness == Brightness.dark
-          ? const Color(0xFF000000)
-          : const Color(0xFFF2F2F7),
+      backgroundColor: appPageBackground(scheme),
       body: Column(
         children: [
           SafeArea(

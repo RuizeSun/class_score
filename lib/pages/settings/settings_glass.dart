@@ -28,6 +28,7 @@ class SettingsGroupCard extends StatelessWidget {
     this.header,
     this.footer,
     this.margin = const EdgeInsets.only(bottom: 12),
+    this.dividerIndent,
   });
 
   /// 卡里的行。通常是 [GlassListTile]、[GlassSwitchTile] 等玻璃行控件。
@@ -41,6 +42,13 @@ class SettingsGroupCard extends StatelessWidget {
 
   final EdgeInsetsGeometry margin;
 
+  /// 强制指定分隔线缩进。
+  ///
+  /// 默认缩进是组件按「前一行是不是带 leading 的 [GlassListTile]」推断的（56）。
+  /// 但行一旦被包了一层（比如侧边栏每行都套了 `AnimatedContainer` 做过渡），
+  /// 推断就退化成 16——分隔线会横穿到图标下面。这种时候显式传 56。
+  final double? dividerIndent;
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -50,6 +58,7 @@ class SettingsGroupCard extends StatelessWidget {
     );
     return GlassGroupedSection(
       margin: margin,
+      dividerIndent: dividerIndent,
       surfaceStyle: GlassSurfaceStyle.solid,
       header: header == null
           ? null
@@ -173,15 +182,38 @@ class GlassOnSolid extends StatelessWidget {
 /// 底部、带 Material elevation 与圆角的深色条，出现在玻璃界面里就是另一套语言。
 ///
 /// 返回的 `VoidCallback` 可用来提前收起这条消息。
+///
+/// ## 为什么一律走 `GlassToastType.neutral` + 自带图标
+///
+/// `GlassToast` 的语义词条会干两件事：给图标上色，以及**在胶囊描一圈同色的
+/// 1px 边**（见 `glass_toast.dart` 的 `semanticColor.withValues(alpha: 0.2)`）。
+/// 后者在有色底（尤其是粉/暖色主题）上非常扎眼——玻璃本身是透明微折射的，
+/// 外沿却挂着一圈绿，看起来像「描边跑出来了」而不是「成功」。
+///
+/// `neutral` 的语义色是 `secondaryLabel`（灰），描边就退成一道中性的玻璃外沿，
+/// 和图标语义分开：**颜色只承担语义，外沿只承担结构**。图标仍然是彩色的
+/// （`Icon` 自带的 color 优先级高于外层 `IconTheme`，不会被 neutral 的灰盖住）。
 VoidCallback showSettingsMessage(
   BuildContext context, {
   required String message,
   GlassToastType type = GlassToastType.success,
 }) {
+  final scheme = Theme.of(context).colorScheme;
+  final (IconData icon, Color color) = switch (type) {
+    GlassToastType.success => (Icons.check_circle_rounded, const Color(0xFF34C759)),
+    GlassToastType.error => (Icons.error_rounded, scheme.error),
+    GlassToastType.warning => (Icons.warning_amber_rounded, const Color(0xFFFF9F0A)),
+    GlassToastType.info => (Icons.info_rounded, const Color(0xFF0A84FF)),
+    GlassToastType.neutral => (Icons.info_rounded, scheme.onSurface.withValues(alpha: 0.6)),
+  };
+
   return GlassToast.show(
     context,
     message: message,
-    type: type,
+    icon: Icon(icon, color: color),
+    // 语义词只用来取色的话会把绿边一起带出来，这里换成 neutral，
+    // 语义改由上面的图标单独表达。
+    type: GlassToastType.neutral,
     position: GlassToastPosition.bottom,
     // 出错的信息需要多看两眼；成功/信息 2 秒足够。
     duration: Duration(seconds: type == GlassToastType.error ? 3 : 2),

@@ -16,6 +16,7 @@ import 'services/tray_service.dart';
 import 'services/sync/sync_service.dart';
 import 'services/update_service.dart';
 import 'services/window_service.dart';
+import 'theme/app_theme.dart';
 import 'widgets/desktop_schedule/desktop_schedule_common.dart';
 import 'providers/group_provider.dart';
 import 'providers/student_provider.dart';
@@ -134,6 +135,9 @@ class _AppBodyState extends State<AppBody> {
           useMaterial3: true,
           tooltipTheme: _glassTooltipTheme(scheme),
         ),
+        // 兜住 MaterialApp 那份「黄色双下划线」的调试兜底文本样式，
+        // 否则 Overlay 里的玻璃提示会带上黄线（见 appTextFallback 的注释）。
+        builder: appTextFallback,
         home: const AppEntry(),
       ),
     );

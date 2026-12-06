@@ -20,6 +20,7 @@ import 'sync_conflict_view.dart';
 import 'sync_settings_view.dart';
 import 'settings_common.dart';
 import 'settings_glass.dart';
+import '../../theme/app_theme.dart';
 import '../../widgets/glass_buttons.dart';
 import '../../widgets/motion.dart';
 import '../../models/group.dart';
@@ -91,11 +92,10 @@ class _SettingsHubPageState extends State<SettingsHubPage>
         // 的页头给出，AppBar 只是重复一遍。窄屏需要的「打开侧边栏」入口改成
         // 一条自制玻璃栏（见下面的 Row）。
         return Scaffold(
-          // iOS grouped 背景：浅色 #F2F2F7 / 深色纯黑。实心白卡要压在浅灰上
-          // 才看得出「分组」，压在白 surface 上就糊成一片。
-          backgroundColor: scheme.brightness == Brightness.dark
-              ? const Color(0xFF000000)
-              : const Color(0xFFF2F2F7),
+          // 底色跟着全站走：浅色用主题 surface（随种子色，默认偏冷白、粉色
+          // 种子下偏暖），深色纯黑。以前这里写死 iOS grouped 的 #F2F2F7，
+          // 从主页或侧边栏切进来会明显「换了一层底色」。
+          backgroundColor: appPageBackground(scheme),
           drawer: isWide ? null : Drawer(child: sidebar),
           body: Column(
             children: [
@@ -161,32 +161,84 @@ class _SettingsHubPageState extends State<SettingsHubPage>
 
     Widget item(IconData icon, String text, SettingsSection section) {
       final selected = _current == section;
-      final row = GlassListTile(
-        leading: Icon(icon),
-        title: Text(text),
-        leadingIconColor: selected ? scheme.primary : null,
-        titleStyle: selected
-            ? TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w600,
-                color: scheme.primary,
-              )
-            : null,
-        onTap: () {
-          setState(() => _current = section);
-          if (!isWide && mounted) Navigator.of(context).pop();
-        },
-      );
-      if (!selected) return row;
       // GlassListTile.isSelected 只在编辑模式下才画高亮，所以选中态自己补一层
-      // 胶囊底色——侧边栏的「当前在哪一项」必须一眼看出来。
-      return Container(
-        margin: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-        decoration: BoxDecoration(
-          color: scheme.primary.withValues(alpha: 0.12),
-          borderRadius: BorderRadius.circular(10),
+      // 底色——侧边栏的「当前在哪一项」必须一眼看出来。
+      //
+      // ## 过渡看不见，真正的原因是「幅度」，不是「时长」
+      //
+      // 拿实机录屏逐帧量过：选中态底色 RGB 与未选中只差 **14**（255 → 241，
+      // 约 5.5%）。这个量级下，无论把动画拉多长，眼睛都只会读到「闪了一下」。
+      // 反证：把时长临时放大到 2 秒，录屏里依然是「看不出渐变」——因为它本来
+      // 就不是速度问题。
+      //
+      // 所以高亮底色要**足够重**：alpha 取 0.28，白底上的平均差约 39，
+      // 与原生 iOS 侧边栏的 #D1D1D6（与白底差约 42）同量级。低于这个量级，
+      // 加多少动画都是白费。
+      //
+      // 同时**三样东西必须一起动**：底板、标题字色、图标色。以前标题走
+      // `titleStyle: selected ? ... : null`、图标走 `leadingIconColor`，
+      // 都是一帧换值——即便底板有过渡，读者的注意力也会被文字那一跳抓走。
+      //
+      // 另外两点：
+      // 1. **每行都挂这层**（没选中就是完全透明）。只在选中行挂的话，切分项时
+      //    旧行是瞬间消失、新行是凭空出现，连插值的机会都没有。
+      // 2. **圆角用 RoundedSuperellipseBorder**：卡片是 26px 连续圆角
+      //    （LiquidRoundedSuperellipse），行内高亮用普通圆角矩形会露出硬边，
+      //    像贴了一张方片。取 20 = 卡片的 26 减去四边的 6，内外同心。
+      final duration = AppMotion.resolve(context, AppMotion.medium);
+      // 高亮底色的浓度：0.28 让白底上的差达到约 39，和原生侧边栏同量级。
+      const selectedFillAlpha = 0.28;
+      final targetColor = selected ? scheme.primary : scheme.onSurface;
+
+      return AnimatedContainer(
+        duration: duration,
+        curve: AppMotion.curve,
+        // **四边统一 6**。以前写的是 horizontal 6 / vertical 1——左右有让位、
+        // 上下几乎贴着卡片边，高亮看着像被卡片裁掉了上下两截。圆角 20 是
+        // 卡片的 26 减这 6，四边等距之后内外两个连续圆角才是同心的。
+        margin: const EdgeInsets.all(6),
+        // **必须裁切**：`GlassListTile` 自带一层「按下高亮」——一个 alpha 0.08、
+        // **没有圆角**的 AnimatedContainer，铺满整行。按住鼠标时它会露出四个
+        // 直角，在 26px 连续圆角的卡片里就是一个灰色方块。Container 设了
+        // decoration 后 clipBehavior 会把子树裁到该形状，正好把这层高亮连同
+        // 它一起收进 20px 连续圆角里，和选中胶囊同一个形状。
+        clipBehavior: Clip.antiAlias,
+        decoration: ShapeDecoration(
+          color: scheme.primary.withValues(alpha: selected ? selectedFillAlpha : 0),
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
         ),
-        child: row,
+        child: GlassListTile(
+          // 垂直内边距 11：行内容（图标 22）上下各 11 → **胶囊本体 44pt**，
+          // 和 iOS 侧边栏的行高同档。注意 `margin` 是加在 decoration **外侧**的，
+          // 它只决定胶囊离卡片边多远、不增高胶囊；胶囊的高度全靠这个
+          // contentPadding——上一版把它压到 6，胶囊就只剩 34pt，明显太矮。
+          contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+          // 图标颜色也走补间：GlassListTile 的 leadingIconColor 是直接换值的，
+          // 传进来就是瞬变；改成自己包一层 TweenAnimationBuilder。
+          leading: TweenAnimationBuilder<Color?>(
+            tween: ColorTween(end: targetColor),
+            duration: duration,
+            curve: AppMotion.curve,
+            builder: (context, color, _) => Icon(icon, color: color),
+          ),
+          title: AnimatedDefaultTextStyle(
+            duration: duration,
+            curve: AppMotion.curve,
+            // 字号两种状态都写 16：改成 15 会让文字宽度变化，观感上又是一次跳。
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              color: targetColor,
+            ),
+            child: Text(text),
+          ),
+          onTap: () {
+            setState(() => _current = section);
+            if (!isWide && mounted) Navigator.of(context).pop();
+          },
+        ),
       );
     }
 
@@ -196,12 +248,16 @@ class _SettingsHubPageState extends State<SettingsHubPage>
         padding: const EdgeInsets.fromLTRB(8, 12, 8, 12),
         children: [
           SettingsGroupCard(
+            // 行被 AnimatedContainer 包了一层，组件就推断不出「前一行有
+            // leading」了（会退化成 16，分隔线横穿到图标下面），显式给 56。
+            dividerIndent: 56,
             children: [
               item(Icons.palette, '个性化', SettingsSection.personalization),
             ],
           ),
           SettingsGroupCard(
             header: '数据',
+            dividerIndent: 56,
             children: [
               item(Icons.group, '分组管理', SettingsSection.group),
               item(Icons.person, '学生管理', SettingsSection.student),
@@ -214,6 +270,7 @@ class _SettingsHubPageState extends State<SettingsHubPage>
           ),
           SettingsGroupCard(
             header: '系统',
+            dividerIndent: 56,
             children: [
               item(Icons.usb, '物理密钥管理', SettingsSection.usbKey),
               item(Icons.smart_toy_outlined, 'AI 服务商', SettingsSection.aiProvider),
