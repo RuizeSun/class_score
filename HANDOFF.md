@@ -2,8 +2,8 @@
 
 ## 元信息
 
-- Flutter **fvm 3.47.9**（.fvmrc 与 CI 两处同步）；仅 Windows。**已发 1.7.2**（本次）；1.7.1=26b1f31、1.7.0=3261df9、1.6.4=338f3e2。
-- last_verified：2026-12-06，**升级路径实测**（真实 v11 快照 / 真实 v10 备份 / 由真实数据反推的 v10 形态：三条路径既有表逐行比对一行不变、新列全 NULL、迁移幂等、失败整体回滚、只读库不换库；另用 Python sqlite3 独立复核一遍）、`flutter analyze lib test` 47 条（全 info/warning，0 error）、`flutter test` 412 条全绿。设置页全量液态玻璃（溢出菜单用 `GlassMenu`，下拉框按用户要求**回滚**为 `MenuAnchor` 承载 + 玻璃面板）。发版核验待本次 CI 完成后补记。
+- Flutter **fvm 3.47.9**（.fvmrc 与 CI 两处同步）；仅 Windows。**已发 1.7.2**（dc5de03）；1.7.1=26b1f31、1.7.0=3261df9、1.6.4=338f3e2。
+- last_verified：2026-12-06，**升级路径实测**（真实 v11 快照 / 真实 v10 备份 / 由真实数据反推的 v10 形态：三条路径既有表逐行比对一行不变、新列全 NULL、迁移幂等、失败整体回滚、只读库不换库；另用 Python sqlite3 独立复核一遍）、`flutter analyze lib test` 47 条（全 info/warning，0 error）、`flutter test` 412 条全绿。设置页全量液态玻璃（溢出菜单用 `GlassMenu`，下拉框按用户要求**回滚**为 `MenuAnchor` 承载 + 玻璃面板）。发版核验：2026-12-06 CI run 47667240764 的 build-windows + mirror-gitee 双 success；release.zip 13,894,884 B，sha256 `3416128e…6294d` 与 .sha256 附件、API asset digest、Gitee latest.json 四方一致，Gitee 资产字节完全相同；tag 1.7.2 指向 dc5de03。
 
 ## 一句话
 
