@@ -40,6 +40,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   double? _progress; // 0-1；null = 总大小未知，走不定进度
   int _receivedBytes = 0;
   int? _totalBytes;
+  String _stage = '正在准备安装…';
   String? _error;
 
   bool get _busy =>
@@ -68,9 +69,18 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         },
       );
       if (!mounted) return;
-      setState(() => _phase = _UpdatePhase.installing);
+      setState(() {
+        _phase = _UpdatePhase.installing;
+        _stage = '正在准备安装…';
+      });
       // 成功时该方法内部会拉起更新脚本并 exit(0)，不会走到这里
-      await UpdateService.instance.installUpdate(zip);
+      await UpdateService.instance.installUpdate(
+        zip,
+        onStage: (stage) {
+          if (!mounted) return;
+          setState(() => _stage = stage);
+        },
+      );
     } catch (error) {
       if (!mounted) return;
       setState(() {
@@ -226,7 +236,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
             const SizedBox(width: 12),
             Expanded(
               child: Text(
-                '下载完成，正在准备安装，应用即将重启…',
+                _stage,
                 style: theme.textTheme.bodySmall
                     ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
               ),

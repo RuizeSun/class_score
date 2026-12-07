@@ -787,8 +787,14 @@ class UpdateService {
   /// 复制到安装目录（不删除任何旧文件，data/score.db 等运行期数据不受影响），
   /// 然后重新启动应用并清理临时目录。
   ///
+  /// [onStage] 上报当前阶段的人话文案。解压 13.9MB 的包在低配一体机上可能要
+  /// 十几秒，没有这一层反馈时弹窗只会停在「即将重启」上，看起来像卡死。
+  ///
   /// 成功时本方法不会返回（进程已退出）；失败抛异常，由调用方展示错误。
-  Future<void> installUpdate(File zip) async {
+  Future<void> installUpdate(
+    File zip, {
+    void Function(String stage)? onStage,
+  }) async {
     final exePath = Platform.resolvedExecutable;
     final appDir = p.dirname(exePath);
     final exeName = p.basename(exePath);
@@ -796,6 +802,7 @@ class UpdateService {
     final extractDir = p.join(tempDirPath, 'extracted');
 
     // 1) 解压（PowerShell Expand-Archive，Windows 自带，不引入依赖）
+    onStage?.call('正在解压更新包…');
     final expand = await Process.run(
       'powershell.exe',
       [
@@ -815,6 +822,7 @@ class UpdateService {
     //    会把中文注释后的换行吞掉、让脚本静默失效）。
     // 脚本放在系统临时目录根而不是 TempDir 里：执行中的 .ps1 会被占用，
     // 放在 TempDir 内会导致收尾删不掉整个临时目录（实测残留）。
+    onStage?.call('正在准备安装程序…');
     final helper = File(
       p.join(Directory.systemTemp.path, 'class_score_update_helper.ps1'),
     );
@@ -830,6 +838,11 @@ class UpdateService {
     // 只有我们自己创建的临时目录才允许脚本收尾时删除；防呆：万一传入的 zip
     // 在别处（例如 %TEMP% 根），清理会把整个目录删掉。
     final ownsTempDir = p.basename(tempDirPath).startsWith('class_score_update');
+    // 失败时的诊断日志落到 %TEMP% 根：临时目录一旦被清理，日志就再也拿不到了。
+    final logCopyPath = p.join(
+      Directory.systemTemp.path,
+      'class_score_update_last.log',
+    );
     final helperProcess = await Process.start(
       'powershell.exe',
       [
@@ -848,6 +861,8 @@ class UpdateService {
         appDir,
         '-ExeName',
         exeName,
+        '-LogCopy',
+        logCopyPath,
         if (ownsTempDir) '-Cleanup',
       ],
       // 工作目录不能用 tempDirPath：进程 CWD 指向该目录时 Windows 拒绝删除它，
@@ -859,8 +874,10 @@ class UpdateService {
 
     // 4) 确认脚本真的跑起来了（编码 / 执行策略 / 路径问题的第一现场）：
     //    等它写 BEGIN 日志；超时或有 ERROR 就取消本次更新，应用保持运行。
+    // 30 秒而不是 6 秒：低配一体机上 PowerShell 冷启动 + 杀软扫一遍刚写的 .ps1
+    // 可能要好几秒，6 秒会误判成「没启动」。
     final logFile = File(p.join(tempDirPath, 'update_helper.log'));
-    for (var i = 0; i < 60; i++) {
+    for (var i = 0; i < 300; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 100));
       String text;
       try {
@@ -873,15 +890,30 @@ class UpdateService {
         throw Exception('更新脚本执行失败：' + text.trim());
       }
       if (text.contains('BEGIN')) {
+        onStage?.call('正在退出并替换文件，应用马上重新启动…');
         // 脚本已经接管：退出，让它在后台替换文件并重启
         exit(0);
       }
     }
+    // 放弃时必须把脚本一起杀掉：它是一个独立进程，光抛异常会让它变成孤儿，
+    // 继续在主进程退出后替换文件（实测：用户关掉应用时会突然弹出新版本）。
+    try {
+      helperProcess.kill();
+    } catch (_) {}
     throw Exception('更新脚本未能启动，已取消本次更新（应用保持运行）');
   }
 
   /// 更新脚本：等待旧进程退出 -> 快照当前程序文件 -> 覆盖新文件 -> 启动并
   /// 监视新版本（30 秒内退出即整包回滚重启旧版）。
+  ///
+  /// 三条失败路径都必须让用户还能用上应用：
+  /// 1. 复制失败（exe 仍被旧进程 / 杀软占用）——重试 6 次，仍失败就回滚并重启旧版；
+  /// 2. 新版本启动失败或 30 秒内退出——回滚并重启旧版；
+  /// 3. 任何异常——回滚并重启旧版，同时把日志复制到 %TEMP% 供事后排查。
+  ///
+  /// 快照必须覆盖 data/ 下的**程序文件**（app.so / icudtl.dat / flutter_assets）：
+  /// 只快照根目录时，回滚会把新 app.so 留在旧 exe 旁边，Dart 与原生版本错配。
+  /// data/score.db 与 backups/ 是用户数据，任何情况下都不碰。
   ///
   /// 注意：脚本必须是纯 ASCII 并带 UTF-8 BOM 写入。PowerShell 5.1 读无 BOM 的
   /// 脚本时按系统 ANSI(GBK) 解码，中文注释里的字节会吞掉换行、把后续语句并进
@@ -893,6 +925,7 @@ param(
     [string]$ExtractDir,
     [string]$AppDir,
     [string]$ExeName,
+    [string]$LogCopy,
     [switch]$Cleanup
 )
 $ErrorActionPreference = 'Stop'
@@ -900,13 +933,51 @@ $logPath = Join-Path $TempDir 'update_helper.log'
 function Write-Log([string]$m) {
     try { Add-Content -LiteralPath $logPath -Value ((Get-Date).ToString('o') + ' ' + $m) } catch {}
 }
+# Always leave a copy of the log outside the temp dir: on failure the temp dir is the
+# only other place it exists and the user can no longer reach it from the UI.
+function Copy-LogAway {
+    if ([string]::IsNullOrEmpty($LogCopy)) { return }
+    try { Copy-Item -LiteralPath $logPath -Destination $LogCopy -Force } catch {}
+}
+$script:snapshotDir = Join-Path $TempDir 'snapshot'
+function Restore-ProgramFiles {
+    Write-Log 'ROLLBACK'
+    try {
+        Copy-Item -Path (Join-Path $script:snapshotDir '*') -Destination $AppDir -Recurse -Force
+        Write-Log 'ROLLBACK_COPIED'
+    } catch { Write-Log ('ROLLBACK_FAILED ' + $_.Exception.Message) }
+}
+function Start-AppProcess {
+    try {
+        $p = Start-Process -FilePath (Join-Path $AppDir $ExeName) -WorkingDirectory $AppDir -PassThru
+        Write-Log ('STARTED pid=' + $p.Id)
+        return $p
+    } catch {
+        Write-Log ('START_FAILED ' + $_.Exception.Message)
+        return $null
+    }
+}
 Write-Log ('BEGIN oldpid=' + $OldPid + ' app=' + $AppDir + ' exe=' + $ExeName)
 try {
     if ($OldPid -gt 0) {
         Write-Log 'WAIT old process'
         Wait-Process -Id $OldPid -ErrorAction SilentlyContinue
     }
-    Start-Sleep -Milliseconds 800
+    # Wait until the exe handle is actually released. Waiting on the PID alone is not
+    # enough: antivirus and the shell can still hold the image for a while.
+    $ready = $false
+    for ($i = 0; $i -lt 10; $i++) {
+        Start-Sleep -Milliseconds 300
+        try {
+            $probe = Join-Path $AppDir $ExeName
+            if (Test-Path -LiteralPath $probe) {
+                $fs = [IO.File]::Open($probe, 'Open', 'ReadWrite', 'None')
+                $fs.Close()
+            }
+            $ready = $true; break
+        } catch { Write-Log ('EXE_LOCKED attempt=' + ($i + 1)) }
+    }
+    if (-not $ready) { Write-Log 'EXE_STILL_LOCKED continue anyway' }
 
     # release.zip root holds files directly (CI packs Release/*); accept one wrapping folder too
     $source = $ExtractDir
@@ -914,52 +985,65 @@ try {
     if ($children.Count -eq 1 -and $children[0].PSIsContainer) { $source = $children[0].FullName }
     Write-Log ('SOURCE ' + $source)
 
-    # snapshot current program files (skip runtime data: data/, backups/)
-    $snapshotDir = Join-Path $TempDir 'snapshot'
-    if (Test-Path $snapshotDir) { Remove-Item -LiteralPath $snapshotDir -Recurse -Force }
-    New-Item -ItemType Directory -Path $snapshotDir -Force | Out-Null
+    # Snapshot the PROGRAM payload (never user data: data\score.db and backups\).
+    # data\app.so / icudtl.dat / flutter_assets are program payload too - if they are
+    # not snapshotted, a rollback leaves the new Dart snapshot next to the old exe.
+    if (Test-Path $script:snapshotDir) { Remove-Item -LiteralPath $script:snapshotDir -Recurse -Force }
+    New-Item -ItemType Directory -Path $script:snapshotDir -Force | Out-Null
+    $userData = @('score.db', 'score.db-wal', 'score.db-shm')
     $programFiles = @(Get-ChildItem -LiteralPath $AppDir -Force | Where-Object { $_.Name -notin @('data', 'backups') })
-    foreach ($f in $programFiles) {
-        Copy-Item -LiteralPath $f.FullName -Destination $snapshotDir -Recurse -Force
+    foreach ($f in $programFiles) { Copy-Item -LiteralPath $f.FullName -Destination $script:snapshotDir -Recurse -Force }
+    $dataDir = Join-Path $AppDir 'data'
+    if (Test-Path -LiteralPath $dataDir) {
+        $dataSnapshot = Join-Path $script:snapshotDir 'data'
+        New-Item -ItemType Directory -Path $dataSnapshot -Force | Out-Null
+        foreach ($f in @(Get-ChildItem -LiteralPath $dataDir -Force | Where-Object { $_.Name -notin $userData })) {
+            Copy-Item -LiteralPath $f.FullName -Destination $dataSnapshot -Recurse -Force
+        }
     }
     Write-Log ('SNAPSHOT files=' + $programFiles.Count)
 
-    Copy-Item -Path (Join-Path $source '*') -Destination $AppDir -Recurse -Force
+    # Retry: a freshly exited exe or a just-written file can be held by antivirus.
+    $copied = $false
+    for ($i = 0; $i -lt 6; $i++) {
+        try {
+            Copy-Item -Path (Join-Path $source '*') -Destination $AppDir -Recurse -Force -ErrorAction Stop
+            $copied = $true; break
+        } catch {
+            Write-Log ('COPY_RETRY attempt=' + ($i + 1) + ' ' + $_.Exception.Message)
+            Start-Sleep -Milliseconds 700
+        }
+    }
+    if (-not $copied) { throw 'copy failed' }
     Write-Log 'COPIED'
 
-    $newExe = Join-Path $AppDir $ExeName
-    $proc = $null
-    try { $proc = Start-Process -FilePath $newExe -WorkingDirectory $AppDir -PassThru } catch {
-        Write-Log ('START_FAILED ' + $_.Exception.Message)
-    }
+    $proc = Start-AppProcess
     $healthy = $false
     if ($null -ne $proc) {
-        Write-Log ('STARTED pid=' + $proc.Id)
         $healthy = $true
         try { $proc.WaitForExit(30000) | Out-Null; if ($proc.HasExited) { $healthy = $false } } catch {}
     }
     Write-Log ('HEALTH ' + $healthy)
     if (-not $healthy) {
-        Write-Log 'ROLLBACK'
         if ($null -ne $proc) { try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {} }
+        Restore-ProgramFiles
         Start-Sleep -Milliseconds 800
-        Copy-Item -Path (Join-Path $snapshotDir '*') -Destination $AppDir -Recurse -Force
-        try {
-            $restored = Start-Process -FilePath $newExe -WorkingDirectory $AppDir -PassThru
-            Write-Log ('ROLLED_BACK restarted pid=' + $restored.Id)
-        } catch {
-            Write-Log ('ROLLBACK_START_FAILED ' + $_.Exception.Message)
-        }
+        Start-AppProcess | Out-Null
     } else {
         Write-Log 'ROLLED_FORWARD'
     }
     Write-Log 'DONE'
 } catch {
     Write-Log ('ERROR ' + $_.Exception.Message)
+    # A failed copy must not leave the user with no app at all.
+    try {
+        Restore-ProgramFiles
+        Start-AppProcess | Out-Null
+    } catch { Write-Log ('RECOVERY_FAILED ' + $_.Exception.Message) }
+    Copy-LogAway
     throw
 }
-# keep a copy of the log outside the temp dir for post-mortem, then clean up
-try { Copy-Item -LiteralPath $logPath -Destination (Join-Path $env:TEMP 'class_score_update_last.log') -Force } catch {}
+Copy-LogAway
 Write-Log ('CLEANUP_START ' + $Cleanup + ' dir=' + $TempDir)
 if ($Cleanup) {
     Start-Sleep -Seconds 2

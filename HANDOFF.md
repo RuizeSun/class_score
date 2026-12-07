@@ -2,8 +2,7 @@
 
 ## 元信息
 
-- Flutter **fvm 3.47.9**（.fvmrc 与 CI 两处同步）；仅 Windows。**已发 1.7.2**（dc5de03）；1.7.1=26b1f31、1.7.0=3261df9、1.6.4=338f3e2。
-- last_verified：2026-12-06，**升级路径实测**（真实 v11 快照 / 真实 v10 备份 / 由真实数据反推的 v10 形态：三条路径既有表逐行比对一行不变、新列全 NULL、迁移幂等、失败整体回滚、只读库不换库；另用 Python sqlite3 独立复核一遍）、`flutter analyze lib test` 47 条（全 info/warning，0 error）、`flutter test` 412 条全绿。设置页全量液态玻璃（溢出菜单用 `GlassMenu`，下拉框按用户要求**回滚**为 `MenuAnchor` 承载 + 玻璃面板）。发版核验：2026-12-06 CI run 47667240764 的 build-windows + mirror-gitee 双 success；release.zip 13,894,884 B，sha256 `3416128e…6294d` 与 .sha256 附件、API asset digest、Gitee latest.json 四方一致，Gitee 资产字节完全相同；tag 1.7.2 指向 dc5de03。
+- last_verified：2026-12-07，**自动更新安装脚本加固**（复制重试 6 次 / 失败回滚并重启 / 快照覆盖 data 程序文件 / 超时 kill 脚本 / 失败也留日志；`flutter analyze lib test` 47 条 0 error、`flutter test` 419 条全绿。另云端 53 对象备份校验全过、seq 1-25 重放与快照一致、1.7.2 的 v12 修复真机已验证）。2026-12-06 升级路径实测（真实 v11 快照 / v10 备份 / 反推 v10 形态：既有表逐行比对一行不变、新列全 NULL、迁移幂等、失败整体回滚、只读库不换库）+ 1.7.2 发版核验（CI run 47667240764 双 success；release.zip 13,894,884 B、sha256 `3416128e…6294d` 与 .sha256 / API digest / Gitee latest.json 四方一致；tag 1.7.2=dc5de03）。
 
 ## 一句话
 
@@ -45,21 +44,22 @@ sqflite_common_ffi / fl_chart,csv,excel,file_picker / window_manager,desktop_mul
 - 库打不开**只对坏库自愈**（NOTADB 26 / CORRUPT 11 / malformed）：留档 `broken-*` → 试最近备份 → 兜底空库。**被占用/只读/无权限一律 rethrow，绝不改名换库**；替换前后删 -wal/-shm/-journal。启动不许停在转圈：`_beginStartup` 包 try/catch 落 `_StartupErrorPage`，新增 Provider 的 init 留这层。
 - **迁移加列失败必须抛错**：v12 给 `score_record_logs` / `score_record_archives` 加 uid 列，ALTER 的异常不能吞——吞了就会「版本升到 12、列却缺」，之后每条引用该列的 SQL 都报 no such column，升级「成功」了功能却是坏的。加列后逐列校验，缺列就抛 → sqflite 回滚整个 onUpgrade 事务 → 库停在旧版原样（只抛错，不改名不换库）。实测见 `test/upgrade_path_test.dart`。
 - `restoreBackup`：校验 → 留档 → 替换 → 失败回滚。`archivePrevious:true` 时旧库存成 `discarded-*` 且**不受 50 份上限清理**。`importFromJson` 整段一个事务；`app_settings.value` 一律 `toString()` 降级。
+- **自动更新安装脚本（`_updaterScript`，独立 PowerShell 进程）四条红线**（2026-12-07 一体机「更新完仍是旧版」定位）：①覆盖失败（exe 被旧进程/杀软占用）必须**重试 6 次**，仍失败就回滚并重启旧版——不能直接 throw 把目录留在「新 app.so+旧 exe」的半新半旧状态（应用再也起不来）；②**catch 分支也要回滚+重启应用+复制日志出去**；③快照必须覆盖 `data/` 下**程序文件**（app.so/icudtl.dat/flutter_assets），只排除 `data/score.db` 与 `backups/`，否则回滚会让 Dart 与原生版本错配；④Dart 侧轮询超时（30 秒）后**必须 `helperProcess.kill()`**，否则脚本变孤儿、等主进程退出后自己换文件（用户点了「取消更新」后关应用反而弹出新版本）。守卫 `test/update_helper_script_test.dart`（7 条：纯 ASCII / 无 `'''` / 有重试 / catch 回滚重启 / 快照覆盖 data / 有 kill / 有 -LogCopy）。解压阶段要给 onStage 文案。
 ## 多端同步（S3 兼容）
 
 - 本机 SQLite 唯一数据源；无服务端、无常驻连接。代码 `services/sync/`，UI `sync_settings_view.dart`。
-- **变更捕获用触发器**（仅 `enabled='1'` 时动）：勿改成写方法各自记账。
+- **变更捕获用触发器**（仅 `enabled='1'` 时动），勿改成写方法各自记账。
 - **身份**：`sync_entity_index` 存「行号 → 随机 uid」，新建让 SQLite 分配 id；外键发布翻 `*_uid`、回放翻回行号，翻不到落 0。
 - **传输**：`journal/<补零 seq>.db` + 同名 `.json`（清单=提交点），写序固定 .db→.json；拉取必须 seq 连续。
 - **发布上界先取** `readPending().cutoffId`，只删 `id<=cutoff`。首同步：buildSeedEvents → 推 → 快照 → 写指针。
-- **epoch**：`SyncPointer.epoch` ↔ `sync_meta.sync_bound_epoch`。世代不同必须停 needsAttention：seq 只增不减，「被换掉」与「我还落后」在 seq 上一样、处置相反；写指针/拍快照都要带回 epoch。
-- **首次接入三选一**：`keepRemote`（archivePrevious + disable）/ `keepLocal`（立新 epoch + pulled_seq 置指针 seq + 全量重播）/ `mergeRemote`（`_pull(ignoreEpoch:true)` 后 push）。**文案提到的每个出口都必须有真按钮**（曾写两个只给一个 → 点同步即死循环）。
-- **逐条容错**：`applyBatch` 每条事件一个 SAVEPOINT。学号唯一且两端都从 1 起必然撞车，改号重试（事务内 MAX+1），改不了留痕跳过；本地有**未发布**改动时保留本地 + 留痕。整批回滚会让 kPulledSeq 不推进 → 卡 error。
-- **冲突逐条处理**（`sync/sync_conflict.dart`+`sync_conflict_view.dart`）。三条出口弄反就静默丢数据：`keepLocal` **不能清本地变更日志**；`keepRemote` **必须清**；`keepBoth` 把云端落到原记录 + 本地另起新行 + **手动补待发布日志**。新 uid = `原uid+"~copy"`（**不带设备号**，随机 uid 会同步成四条）。差异**渲染成人话**；`resolveConflict` 事务里**绝不能调 DatabaseHelper**（同连接死锁）。
+- **epoch**：`SyncPointer.epoch` ↔ `sync_meta.sync_bound_epoch`。世代不同必须停 needsAttention（seq 只增不减，「被换掉」与「我还落后」一样、处置相反）；写指针/拍快照都要带回 epoch。
+- **首次接入三选一**：`keepRemote`(archivePrevious+disable) / `keepLocal`(立新 epoch+pulled_seq 置指针 seq+全量重播) / `mergeRemote`(`_pull(ignoreEpoch:true)` 后 push)。**文案提到的每个出口都必须有真按钮**（曾写两个只给一个 → 死循环）。
+- **逐条容错**：`applyBatch` 每条事件一个 SAVEPOINT。学号唯一且两端都从 1 起必然撞车，改号重试（事务内 MAX+1），改不了留痕跳过；本地有**未发布**改动时保留本地+留痕。整批回滚会让 kPulledSeq 卡住。
+- **冲突逐条处理**（`sync/sync_conflict.dart`+`sync_conflict_view.dart`）。三条出口弄反就静默丢数据：`keepLocal` **不能清本地变更日志**；`keepRemote` **必须清**；`keepBoth` 云端落原记录+本地另起新行+**手动补待发布日志**。新 uid=`原uid+"~copy"`（**不带设备号**）。差异**渲染成人话**；`resolveConflict` 事务里**绝不能调 DatabaseHelper**（死锁）。
 - 进度：`_report()` 按「批/段」上报，`total<=0` 画不确定；**所有出口必须 `clearProgress:true`**。
 - S3 两坑：查询串**键值都编码后排序**；`_send` 必须在 `close()` 前读完响应体。
-- 范围：8 张业务表 + 三个计分口径；**不同步** usb_keys/pin/窗口位置/玻璃档位。凭据 DPAPI 存 `sync_config`；导出 AES-GCM + PBKDF2(12 万次)，**口令错与损坏合并一条提示**。
-- uid =「时间戳+序号+随机数」；**批量写必须用 insert 返回值计数**（曾因相撞 + ignore 静默丢 2.8 万行）。journal 留 2000 段；基线 60 组/1800 学生/12 万记录首推 40~90s。
+- 范围：8 张业务表+三个计分口径；**不同步** usb_keys/pin/窗口位置/玻璃档位。凭据 DPAPI 存 `sync_config`；导出 AES-GCM+PBKDF2(12 万次)，**口令错与损坏合并一条提示**。
+- uid=「时间戳+序号+随机数」；**批量写必须用 insert 返回值计数**（曾相撞+ignore 静默丢 2.8 万行）。journal 留 2000 段；基线 60 组/1800 学生/12 万记录首推 40~90s。
 
 ### 实际使用下的安全性质（勿回退）
 
@@ -78,10 +78,10 @@ sqflite_common_ffi / fl_chart,csv,excel,file_picker / window_manager,desktop_mul
 - 加设置子页：`settings_hub_page.dart` 枚举/副标题/标题/构建四处都加（switch 穷举）；页内跳转用静态钩子。
 - 改状态：`providers/`，新 Provider 在 `main.dart` 注册。改模型：`models/` + `_onCreate`/`_onUpgrade` 且 version 递增（当前 12）。
 - 按钮用 `glass_buttons.dart`，选择控件用 `glass_controls.dart`；勿直接用 Material 按钮/开关。
-- **设置页一律液态玻璃**：分组卡 `SettingsGroupCard` / 表单块 `SettingsPanelCard`（都在 `pages/settings/settings_glass.dart`），行用 `GlassListTile` / `GlassSwitchTile` / `GlassCheckboxTile` / `GlassRadioTile`，弹窗用 `GlassDialog.show` / `confirmSettings` / `showGlassPanel`，单选列表用 `GlassMenu`（不是 `SimpleDialog`），提示用 `showSettingsMessage`（`GlassToast`，不是 `SnackBar`）。**禁止** `ListTile` / `AlertDialog` / `SimpleDialog` / `SwitchListTile` / `TextButton` / `Card` / `Divider` / `AppBar` / `showSnackBar`——`test/settings_material_free_test.dart` 会直接报红。
+- **设置页一律液态玻璃**：分组 `SettingsGroupCard`/表单 `SettingsPanelCard`（`pages/settings/settings_glass.dart`），行用 `GlassListTile`/`GlassSwitchTile`/`GlassCheckboxTile`/`GlassRadioTile`，弹窗 `GlassDialog.show`/`confirmSettings`/`showGlassPanel`，单选 `GlassMenu`（非 `SimpleDialog`），提示 `showSettingsMessage`（非 `SnackBar`）。**禁止** `ListTile`/`AlertDialog`/`SimpleDialog`/`SwitchListTile`/`TextButton`/`Card`/`Divider`/`AppBar`/`showSnackBar`——`test/settings_material_free_test.dart` 报红。
 - 实心卡（`GlassSurfaceStyle.solid`）里的玻璃按钮必须包一层 `GlassOnSolid`，否则 `GlassButton` 会退化成纯色填充（debug 下还会打印 warn）。
-- 溢出菜单（更多操作 / 导入）用 `GlassMenu` + `overlayGlassSettings` + **`platformViewBackdrop: true`**，**不要用 `PopupMenuButton`**——Material 的菜单面板会自画一层深色矩形 elevation 阴影。`platformViewBackdrop` 不能省：Windows Impeller 下 `GlassMenu`/`GlassPopover` 默认走 BlendGroup，浮层内容整体不绘制、只剩一块空玻璃（2026-12-05 实测，`flutter test` 里发现不了，必须真实 `flutter build windows` 跑起来看）。
-- **下拉框 `GlassDropdownField` 保持 `MenuAnchor` 承载 + `GlassContainer` 面板**（`MenuStyle` 里 `backgroundColor`/`shadowColor` 显式置透明、`elevation: 0`）。2026-12-05 曾改成 `GlassPopover`（弹簧形变开场动画），用户真机看过之后要求「回滚下拉框的改动」，已回滚；不要再改回去，也不要给它加开场动画。
+- 溢出菜单用 `GlassMenu`+`overlayGlassSettings`+**`platformViewBackdrop: true`**，**不要 `PopupMenuButton`**（Material 会自画深色 elevation 阴影）。`platformViewBackdrop` 不能省：Windows Impeller 下默认走 BlendGroup，浮层整体不绘制、只剩空玻璃（`flutter test` 发现不了，须真机跑）。
+- **下拉框 `GlassDropdownField` 保持 `MenuAnchor`+`GlassContainer`**（`MenuStyle` 的 `backgroundColor`/`shadowColor` 置透明、`elevation: 0`）。曾改 `GlassPopover`，用户真机看后要求「回滚下拉框的改动」，别改回去、别加开场动画。
 - 原生通道：`windows/runner/*.cpp`，Dart 常量在 `desktop_window_service.dart`。退出用 `app_quit.cpp QuitApplicationNow()`，勿用 `window_manager.destroy()`（5.8s vs 0.14s）。
 - 打包：`fvm flutter build windows --release`；CI 由 commit `build: <版本号>` 推 main。**未获授权严禁发版**。
 - AI 选学生：`ai_roster_capture_page` → `ai_roster_process_page` → `AiRosterService.recognize` → `roster_matcher`；配置存 `ai_roster_settings`。
