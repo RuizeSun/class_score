@@ -2,7 +2,7 @@
 
 ## 元信息
 
-- last_verified：2026-12-08，**非玻璃卡顿五项 + 库版本 13**（①榜单改 `ListView.builder` 懒加载：1800 人首帧 6.5s→93ms；②`InlineLoadingBar` 加 `RepaintBoundary`：320ms 内内容重绘 20→0；③评分页学生卡实例缓存：120 人点选 41.8→26.9ms；④两处「看不见的页面不许查库」门禁；⑤批量写改 `db.batch()`：批量记 60 人 166→15ms。v13 给 `score_records` 补两条索引：学生总分聚合 51→25ms、小组 55→29ms、「最近 N 条」16→0ms。`flutter analyze lib test` 47 条 0 error、`flutter test` 434 条（433 过 + 1 跳过）全绿；升级路径在真实 v11 快照副本上实测：8 张业务表逐行不变、integrity ok、幂等、建索引失败整体回滚、`EXPLAIN QUERY PLAN` 确认索引真被用上。此前：2026-12-07 自动更新安装脚本加固（重试 6 次 / 失败回滚并重启 / 快照覆盖 data 程序文件 / 超时 kill 脚本 / 失败也留日志）；2026-12-06 v12 升级路径实测 + 1.7.2 发版核验（CI run 47667240764 双 success）。
+- last_verified：2026-12-08，**非玻璃卡顿五项 + 库版本 13**（①榜单改 `ListView.builder` 懒加载：1800 人首帧 6.5s→93ms；②`InlineLoadingBar` 加 `RepaintBoundary`：320ms 内内容重绘 20→0；③评分页学生卡实例缓存：120 人点选 41.8→26.9ms；④两处「看不见的页面不许查库」门禁；⑤批量写改 `db.batch()`：批量记 60 人 166→15ms。v13 给 `score_records` 补两条索引：学生总分聚合 51→25ms、小组 55→29ms、「最近 N 条」16→0ms。`flutter analyze lib test` 47 条 0 error、`flutter test` 434 条（433 过 + 1 跳过）全绿；升级路径在真实 v11 快照副本上实测：8 张业务表逐行不变、integrity ok、幂等、建索引失败整体回滚、`EXPLAIN QUERY PLAN` 确认索引真被用上。**1.7.4 已发**（commit f0dffbc、tag 1.7.4；CI run 48088595787 的 build-windows + mirror-gitee 双 success；release.zip 13,910,196 B、sha256 `f50f5f86…73e7` 与 .sha256 附件 / Gitee latest.json 三方一致，Gitee 资产 Content-Length 同值）。此前：2026-12-07 自动更新安装脚本加固（重试 6 次 / 失败回滚并重启 / 快照覆盖 data 程序文件 / 超时 kill 脚本 / 失败也留日志）；2026-12-06 v12 升级路径实测 + 1.7.2 发版核验（CI run 47667240764 双 success）。
 
 ## 一句话
 
