@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../models/score_item.dart';
@@ -27,7 +30,14 @@ import 'ranking_summary_page.dart';
 /// 点击左栏榜单行即联动筛选右栏该学生/小组的记录，避免数据与
 /// 小组/学生名字被分在两个互斥 Tab 里、互相看不到。
 class StatisticsAnalysisPage extends StatefulWidget {
-  const StatisticsAnalysisPage({super.key});
+  const StatisticsAnalysisPage({super.key, this.visible});
+
+  /// 本页是否处在可见 Tab（由 HomePage 注入，null = 一直可见）。
+  ///
+  /// 用途见 [ScoreProvider.setAnalysisVisible]：记分发生在「评分」Tab，而这里
+  /// 的两份榜单与记录列表**只被本页读取**。不可见时还每次记分都重查一遍，
+  /// 等于白扫一次整期记录，还要把不可见的右栏重建一次。
+  final ValueListenable<bool>? visible;
 
   @override
   State<StatisticsAnalysisPage> createState() => _StatisticsAnalysisPageState();
@@ -37,6 +47,34 @@ class _StatisticsAnalysisPageState extends State<StatisticsAnalysisPage>
     with AutomaticKeepAliveClientMixin<StatisticsAnalysisPage> {
   /// 左栏选中的目标：联动右栏记录列表，并高亮左栏该行。
   ({String type, int id, String name})? _selectedTarget;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.visible?.addListener(_onVisibilityChanged);
+    // 首帧同步一次实际可见性：本页可能在「不可见」状态下被创建
+    // （PageView 会在切到本页之前就先建好它）。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _onVisibilityChanged();
+    });
+  }
+
+  @override
+  void dispose() {
+    widget.visible?.removeListener(_onVisibilityChanged);
+    super.dispose();
+  }
+
+  /// 可见性变化：把「我现在在前台/后台」告诉 [ScoreProvider]，切回来时若数据
+  /// 已落后就补一次刷新。
+  void _onVisibilityChanged() {
+    final visible = widget.visible?.value ?? true;
+    final provider = context.read<ScoreProvider>();
+    provider.setAnalysisVisible(visible);
+    if (visible && provider.analysisStale) {
+      unawaited(provider.refreshAnalysisIfStale());
+    }
+  }
 
   /// 打开图表分析页：targetId 为空时打开班级（全部）视图。
   void _openAnalysis(String targetType, int? targetId, String name) {
@@ -175,6 +213,9 @@ class _StatisticsViewState extends State<StatisticsView>
 
   @override
   Widget build(BuildContext context) {
+    // 本帧的「学生 / 小组」模式快照：ListView.builder 的 itemBuilder 延迟执行，
+    // 必须把本帧的值带进去（原因见 [_buildRankingTile]）。
+    final showGroup = _showGroup;
     // 只订阅本栏真正渲染的字段。
     //
     // 以前是 `watch<ScoreProvider>()` 整体订阅：ScoreProvider 每次记分、删除、
@@ -202,157 +243,202 @@ class _StatisticsViewState extends State<StatisticsView>
       competitionRanking: stats.competitionRanking,
     );
 
+    // 工具栏固定在顶部、只有榜单滚动。
+    //
+    // 以前是「SingleChildScrollView 里一整个 Column」：榜单的每一行都在首帧
+    // 一次性构建出来（没有懒加载），而一屏其实只看得见 9 行。60 人班级的实测：
+    // 整个榜单 60 个 RankingTile 全建（约 150ms），1800 人时首帧要 6.5 秒；
+    // 而 ListView.builder 只建可视区那十几个（60 人 83ms、1800 人 63ms）。
+    // 换页 / 记分后的整块重建都走这条路，于是「一有动画就卡」。
     return LoadableContent(
       loading: isLoading,
       hasLoadedOnce: hasLoadedOnce,
       loadingLabel: '正在统计榜单…',
-      child: SingleChildScrollView(
-      padding: const EdgeInsets.all(16),
-      child: Align(
-        alignment: Alignment.topCenter,
-        // 榜单与学生/小组切换同宽居中：宽屏下不把姓名与分数拉开
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(
-            maxWidth: RankingMetrics.contentMaxWidth,
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              // 栏头：替代原 Tab，标明本栏内容
-              const PaneHeader(
-                icon: Icons.leaderboard_outlined,
-                title: '统计报表',
-                padding: EdgeInsets.fromLTRB(0, 0, 0, 8),
-              ),
-              // 工具栏：学生/小组切换 + 小组筛选 + 查询入口收拢在同一行
-              Wrap(
-                spacing: 12,
-                runSpacing: 12,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  GlassSegmentedChoice<bool>(
-                    selected: _showGroup,
-                    onChanged: (value) => setState(() => _showGroup = value),
-                    options: const [
-                      GlassSegmentedOption(
-                        value: false,
-                        label: '学生',
-                        icon: Icons.person,
-                      ),
-                      GlassSegmentedOption(
-                        value: true,
-                        label: '小组',
-                        icon: Icons.groups,
-                      ),
-                    ],
-                  ),
-                  // 学生模式下可按小组筛选榜单
-                  if (!_showGroup)
-                    SizedBox(
-                      width: 220,
-                      child: GlassDropdownField<int?>(
-                        initialValue: stats.filterGroupId,
-                        isExpanded: true,
-                        decoration: const InputDecoration(
-                          border: OutlineInputBorder(),
-                          contentPadding: EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 8,
-                          ),
-                          prefixIcon: Icon(Icons.filter_alt_outlined, size: 18),
-                          prefixIconConstraints: BoxConstraints(minWidth: 36),
-                          isDense: true,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // 以下三块是固定的页头与工具栏：不随榜单滚动，也不必每次重建。
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(
+                  maxWidth: RankingMetrics.contentMaxWidth,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // 栏头：替代原 Tab，标明本栏内容
+                    const PaneHeader(
+                      icon: Icons.leaderboard_outlined,
+                      title: '统计报表',
+                      padding: EdgeInsets.fromLTRB(0, 0, 0, 8),
+                    ),
+                    // 工具栏：学生/小组切换 + 小组筛选 + 查询入口收拢在同一行
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 12,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        GlassSegmentedChoice<bool>(
+                          selected: _showGroup,
+                          onChanged: (value) => setState(() => _showGroup = value),
+                          options: const [
+                            GlassSegmentedOption(
+                              value: false,
+                              label: '学生',
+                              icon: Icons.person,
+                            ),
+                            GlassSegmentedOption(
+                              value: true,
+                              label: '小组',
+                              icon: Icons.groups,
+                            ),
+                          ],
                         ),
-                        items: [
-                          const DropdownMenuItem(
-                            value: null,
-                            child: Text('全部小组'),
-                          ),
-                          ...groups.map(
-                            (g) => DropdownMenuItem(
-                              value: g.id,
-                              child: Text(g.name),
+                        // 学生模式下可按小组筛选榜单
+                        if (!_showGroup)
+                          SizedBox(
+                            width: 220,
+                            child: GlassDropdownField<int?>(
+                              initialValue: stats.filterGroupId,
+                              isExpanded: true,
+                              decoration: const InputDecoration(
+                                border: OutlineInputBorder(),
+                                contentPadding: EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 8,
+                                ),
+                                prefixIcon: Icon(Icons.filter_alt_outlined, size: 18),
+                                prefixIconConstraints: BoxConstraints(minWidth: 36),
+                                isDense: true,
+                              ),
+                              items: [
+                                const DropdownMenuItem(
+                                  value: null,
+                                  child: Text('全部小组'),
+                                ),
+                                ...groups.map(
+                                  (g) => DropdownMenuItem(
+                                    value: g.id,
+                                    child: Text(g.name),
+                                  ),
+                                ),
+                              ],
+                              onChanged: (v) {
+                                // 切换筛选会重跑 9 条查询：先进加载态，再拉数据。
+                                _loadAll(groupId: v, filterChanged: true);
+                              },
                             ),
                           ),
-                        ],
-                        onChanged: (v) {
-                          // 切换筛选会重跑 9 条查询：先进加载态，再拉数据。
-                          _loadAll(groupId: v, filterChanged: true);
-                        },
-                      ),
-                    ),
-                  GlassActionButton.icon(
-                    onPressed: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (ctx) => const RankingSummaryPage(),
+                        GlassActionButton.icon(
+                          onPressed: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (ctx) => const RankingSummaryPage(),
+                              ),
+                            );
+                          },
+                          icon: const Icon(Icons.filter_list, size: 18),
+                          label: const Text('高级查询'),
                         ),
-                      );
-                    },
-                    icon: const Icon(Icons.filter_list, size: 18),
-                    label: const Text('高级查询'),
-                  ),
-                  if (showClassAnalysis)
-                    GlassActionButton.icon(
-                      onPressed: () => widget.onOpenAnalysis?.call(
-                        _showGroup ? 'group' : 'student',
-                        null,
-                        '班级',
-                      ),
-                      icon: const Icon(Icons.bar_chart, size: 18),
-                      label: const Text('班级图表分析'),
-                      variant: GlassActionVariant.prominent,
+                        if (showClassAnalysis)
+                          GlassActionButton.icon(
+                            onPressed: () => widget.onOpenAnalysis?.call(
+                              _showGroup ? 'group' : 'student',
+                              null,
+                              '班级',
+                            ),
+                            icon: const Icon(Icons.bar_chart, size: 18),
+                            label: const Text('班级图表分析'),
+                            variant: GlassActionVariant.prominent,
+                          ),
+                      ],
                     ),
-                ],
+                  ],
+                ),
               ),
-              const SizedBox(height: 16),
-              // 榜单：同名次共处一个圆角块（RankingGroup），不同名次之间统一留白。
-              // 学生 / 小组切换时整块淡入上移；两块高度不同，由 AnimatedSize
-              // 平滑高度变化，避免切换瞬间下方内容整体跳位。
-              AppSizeTransition(
-                child: FadeThroughSwitcher(
-                  switchKey: _showGroup ? 'group' : 'student',
-                  child: rankedEntries.isEmpty
-                      ? const RankingEmptyState()
-                      : Column(
-                          children: [
-                            // 表头：与行内「名称 / 总分」两列对齐
-                            RankingListHeader(title: _showGroup ? '小组' : '学生'),
-                            for (var i = 0; i < rankedEntries.length; i++) ...[
-                              if (i > 0)
-                                SizedBox(
-                                  height: stats.mergeSameRank
-                                      ? RankingMetrics.rankGroupSpacing
-                                      : RankingMetrics.rowSpacing,
+            ),
+          ),
+          const SizedBox(height: 16),
+          // 榜单：同名次共处一个圆角块（RankingGroup），不同名次之间统一留白。
+          // 学生 / 小组切换时整块淡入；用 [ListView.builder] 按名次组懒加载，
+          // 只有落在可视区的名次组才会被构建（见本方法开头的说明）。
+          Expanded(
+            child: FadeThroughSwitcher(
+              expand: true,
+              switchKey: _showGroup ? 'group' : 'student',
+              child: rankedEntries.isEmpty
+                  ? const RankingEmptyState()
+                  : Align(
+                      alignment: Alignment.topCenter,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          maxWidth: RankingMetrics.contentMaxWidth,
+                        ),
+                        child: ListView.builder(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                          // +1 是顶部的表头。
+                          itemCount: rankedEntries.length + 1,
+                          itemBuilder: (context, index) {
+                            if (index == 0) {
+                              // 表头：与行内「名称 / 总分」两列对齐
+                              return Padding(
+                                padding: const EdgeInsets.only(bottom: 0),
+                                child: RankingListHeader(
+                                  title: _showGroup ? '小组' : '学生',
                                 ),
-                              RankingGroup(
+                              );
+                            }
+                            final entryIndex = index - 1;
+                            final entry = rankedEntries[entryIndex];
+                            return Padding(
+                              // 不同名次之间统一留白（第一组不额外加）
+                              padding: EdgeInsets.only(
+                                top: entryIndex == 0
+                                    ? 0
+                                    : (stats.mergeSameRank
+                                          ? RankingMetrics.rankGroupSpacing
+                                          : RankingMetrics.rowSpacing),
+                              ),
+                              child: RankingGroup(
                                 children: [
-                                  for (final row in rankedEntries[i].rows)
+                                  for (final row in entry.rows)
                                     _buildRankingTile(
-                                      rankedEntries[i].rank,
+                                      entry.rank,
                                       row,
+                                      isGroup: showGroup,
                                     ),
                                 ],
                               ),
-                            ],
-                          ],
+                            );
+                          },
                         ),
-                ),
-              ),
-            ],
+                      ),
+                    ),
+            ),
           ),
-        ),
+        ],
       ),
-    ),
     );
   }
 
   /// 构建一行排名行：学生榜为「姓名#学号 + 所属小组」，小组榜为「组名 + 成员数」，
   /// 两者结构与行高一致（见 [RankingTile]）。
   /// 点击整行 = 联动筛选右栏记录；行尾图标 = 打开该目标的图表分析。
-  Widget _buildRankingTile(int rank, Map<String, dynamic> data) {
-    final isGroup = _showGroup;
+  ///
+  /// [isGroup] 必须由调用方按**构建时**的 [_showGroup] 快照传入，不能在函数里
+  /// 现读 [_showGroup]：榜单用 ListView.builder 懒加载，itemBuilder 是延迟到
+  /// 布局时才执行的闭包。淡出中的旧列表会在新一帧里再跑一次 itemBuilder，
+  /// 若那时才读 [_showGroup]，旧的学生榜会被当场渲染成「小组」形态
+  /// （副标题变成「0 名成员」），过渡中出现一眼可见的错乱。
+  Widget _buildRankingTile(
+    int rank,
+    Map<String, dynamic> data, {
+    required bool isGroup,
+  }) {
     final targetType = isGroup ? 'group' : 'student';
     final name = data['name'] as String;
     final id = data['id'] as int;

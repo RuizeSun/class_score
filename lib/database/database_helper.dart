@@ -69,7 +69,7 @@ class DatabaseHelper {
 
     initializeFfi();
     final options = OpenDatabaseOptions(
-      version: 12,
+      version: 13,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
     );
@@ -239,6 +239,7 @@ class DatabaseHelper {
     await _createV10Tables(db);
     await _createV11Tables(db);
     await _createV12Tables(db);
+    await _createV13Indexes(db);
   }
 
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
@@ -285,6 +286,9 @@ class DatabaseHelper {
     }
     if (oldVersion < 12) {
       await _createV12Tables(db);
+    }
+    if (oldVersion < 13) {
+      await _createV13Indexes(db);
     }
   }
 
@@ -516,6 +520,65 @@ class DatabaseHelper {
   @visibleForTesting
   Future<void> debugRunV12Migration() async =>
       _createV12Tables(await database);
+
+  /// v13：给 score_records 补两条业务索引。
+  ///
+  /// 起因（2026-12-08 性能实测）：这张表**一条业务索引都没有**，而它上面跑的
+  /// 全是「按学生/小组汇总分数」的聚合查询。每个学生的总分都靠一次全表扫描
+  /// 才能关联出他的记录，班里有几个学生就扫几遍。
+  ///
+  /// 实测（1800 学生 / 12 万行 / 每期 3 万行，已预热取单次）：
+  ///   · 学生总分聚合：51ms → 25ms（`target_type, target_id, period`）
+  ///   · 小组总分聚合：55ms → 29ms
+  ///   · 「最近 N 条」分页：16ms → 0ms（`period, create_time`）
+  ///   · 整期记录列表（3 万行全取）：121ms → 93ms
+  /// 建索引一次性开销：12 万行约 96ms + 79ms（只在升级那一次）。
+  ///
+  /// 两条索引各有分工，缺一不可：
+  ///   · `target` 服务 LEFT JOIN 的谓词（target_type/target_id/period 三段全等）
+  ///   · `period_time` 服务「按周期取、按时间倒序、只取前 N 条」——SQLite 可以
+  ///     顺着索引走 N 行就停，不必把整期排完序再截断
+  ///
+  /// **只加索引，不动任何数据。** 索引是纯结构变更：不加列、不 UPDATE 行，
+  /// 因此不会触发 v11 的 `*_sync_au` 触发器（云端不会凭空多出伪变更）。
+  ///
+  /// **幂等**：`IF NOT EXISTS`，重复执行无副作用（备份回滚后重跑也安全）。
+  Future<void> _createV13Indexes(Database db) async {
+    const indexes = <String, String>{
+      'idx_score_records_target':
+          'CREATE INDEX IF NOT EXISTS idx_score_records_target '
+              'ON score_records(target_type, target_id, period)',
+      'idx_score_records_period_time':
+          'CREATE INDEX IF NOT EXISTS idx_score_records_period_time '
+              'ON score_records(period, create_time)',
+    };
+    for (final statement in indexes.values) {
+      await db.execute(statement);
+    }
+    // **建索引失败必须让整次迁移失败**：和 v12 加列同理——吞掉异常就会
+    // 「版本升到 13、索引却不在」，之后每次聚合都退化成全表扫描，用户只会
+    // 觉得「这版还是卡」，而没有任何地方报错。
+    //
+    // 抛出去之后：sqflite 把 onUpgrade 整体包在事务里 → 异常 → 事务回滚 →
+    // 库停在旧版原样（索引一条都不会留下），启动页提示失败；用户腾出磁盘
+    // 空间后下次启动重新升级即可。这里只抛错，不改名、不换库。
+    final rows = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type='index' "
+      "AND name IN (${indexes.keys.map((n) => "'$n'").join(',')})",
+    );
+    final created = rows.map((r) => r['name'] as String).toSet();
+    final missing = indexes.keys.toSet().difference(created);
+    if (missing.isNotEmpty) {
+      throw StateError(
+        '数据库迁移失败：score_records 缺少索引 $missing（库版本保持不变，'
+        '请检查磁盘空间/文件权限后重新启动应用）',
+      );
+    }
+  }
+
+  /// 仅供测试：重跑一次 v13 迁移，验证它幂等。
+  @visibleForTesting
+  Future<void> debugRunV13Migration() async => _createV13Indexes(await database);
 
   /// 参与同步的业务表（全部以整数 id 为主键）。
   ///
@@ -1458,6 +1521,49 @@ class DatabaseHelper {
     return db.insert('score_record_logs', data);
   }
 
+  /// 批量写入修改历史（[logs] 每项必须带 record_id）。
+  ///
+  /// 与 [insertScoreRecordLog] 写进去的行完全一致，只是把「逐条查 uid +
+  /// 逐条插入」压成「一次 IN 查 uid + 一次 batch 插入」：批量记 60 人时，
+  /// 原来是 120 次跨 isolate 往返，现在是 3 次。
+  ///
+  /// uid 仍然按 sync_entity_index 现取（理由见 [insertScoreRecordLog] 的注释：
+  /// 发布那一刻记录可能已被删除，所以必须在写日志的当下留一份在本行上）。
+  Future<int> insertScoreRecordLogs(List<Map<String, dynamic>> logs) async {
+    if (logs.isEmpty) return 0;
+    final db = await database;
+    final ids = [
+      for (final log in logs)
+        if (log['record_id'] is int) log['record_id'] as int,
+    ];
+    final uids = <int, String>{};
+    if (ids.isNotEmpty) {
+      final rows = await db.query(
+        'sync_entity_index',
+        columns: ['local_id', 'entity_uid'],
+        where:
+            "table_name = 'score_records' "
+            'AND local_id IN (${List.filled(ids.length, '?').join(',')})',
+        whereArgs: ids,
+      );
+      for (final row in rows) {
+        final localId = row['local_id'];
+        final uid = row['entity_uid'];
+        if (localId is int && uid is String) uids[localId] = uid;
+      }
+    }
+    final batch = db.batch();
+    for (final log in logs) {
+      final data = Map<String, dynamic>.from(log);
+      final recordId = data['record_id'];
+      final uid = recordId is int ? uids[recordId] : null;
+      if (uid != null && uid.isNotEmpty) data['record_uid'] = uid;
+      batch.insert('score_record_logs', data);
+    }
+    final results = await batch.commit();
+    return results.length;
+  }
+
   /// 获取某条评分记录的修改历史（按时间倒序，最新在前）。
   Future<List<Map<String, dynamic>>> getScoreRecordLogs(int recordId) async {
     final db = await database;
@@ -1470,18 +1576,26 @@ class DatabaseHelper {
   }
 
   /// 批量插入评分记录并返回每条新记录的主键 id（用于写入“新增”历史）。
+  ///
+  /// **用 Batch 而不是在 transaction 里逐条 insert**：一次记分给全班 60 人
+  /// 批量加分时，逐条 insert 要发 60 次跨 isolate 消息（sqflite_common_ffi
+  /// 的每条操作都是一次消息往返），表现为「点完批量记分要干等半秒」。
+  /// Batch 把整批操作打包成**一次** batch 调用（内部仍在一个事务里，中途
+  /// 失败整体回滚），触发器的可见性与逐条写完全一样。
   Future<List<int>> insertScoreRecordsReturningIds(
     List<Map<String, dynamic>> records,
   ) async {
+    if (records.isEmpty) return const [];
     final db = await database;
-    final ids = <int>[];
-    await db.transaction((txn) async {
-      for (final record in records) {
-        final id = await txn.insert('score_records', record);
-        ids.add(id);
-      }
-    });
-    return ids;
+    final batch = db.batch();
+    for (final record in records) {
+      batch.insert('score_records', record);
+    }
+    final results = await batch.commit();
+    return [
+      for (final result in results)
+        if (result is int) result else 0,
+    ];
   }
 
   /// 将指定评分记录移入回收站（同时写“删除”历史），并物理移出 score_records。

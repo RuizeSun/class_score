@@ -7,6 +7,7 @@ import 'package:window_manager/window_manager.dart';
 import '../../models/window_close_action.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/personalization_provider.dart';
+import '../../providers/score_provider.dart';
 import '../../services/app_shell_service.dart';
 import '../../services/sync/sync_service.dart';
 import '../../services/tray_service.dart';
@@ -46,15 +47,30 @@ class _HomePageState extends State<HomePage>
 
   late final List<Widget> _pages;
 
+  /// 仪表盘是否处在可见 Tab：注入给 [DashboardPage]，让它别在背后白查六条。
+  ///
+  /// 切走时**立刻**置 false（动画 300ms 期间攒下的记分不再触发重查）；
+  /// 切回时等切换动画真正结束才置 true（避免六条查询和滑动动画抢帧）。
+  final ValueNotifier<bool> _dashboardVisible = ValueNotifier<bool>(true);
+
+  /// 「查询」Tab 是否可见：注入给 [StatisticsAnalysisPage]。
+  ///
+  /// 与 [_dashboardVisible] 同理——榜单与记录列表只有这个 Tab 会读，用户在
+  /// 评分页记分时不该顺手把整期记录再扫一遍。
+  final ValueNotifier<bool> _queryVisible = ValueNotifier<bool>(false);
+
   @override
   void initState() {
     super.initState();
     _pages = [
       // 点击「最近评分」时切到「查询」Tab：查询页本身是底部导航的 Tab
       // （Scaffold 无 AppBar / 返回按钮），不能再被 push 成整屏路由。
-      DashboardPage(onOpenQueryTab: () => _switchTab(_queryTabIndex)),
+      DashboardPage(
+        onOpenQueryTab: () => _switchTab(_queryTabIndex),
+        visible: _dashboardVisible,
+      ),
       const ScoreInputPage(),
-      const StatisticsAnalysisPage(),
+      StatisticsAnalysisPage(visible: _queryVisible),
       const SettingsHubPage(),
     ];
     _pageController = PageController(initialPage: _currentIndex);
@@ -69,6 +85,12 @@ class _HomePageState extends State<HomePage>
     // 平时不会 dispose，但测试与将来「重新挂载主页」都会走到。
     _auth = context.read<AuthProvider>();
     _auth.addListener(_onAuthStateChanged);
+    // 起始停在「主页」，而「查询」Tab 这一帧还没被创建。先把可见性同步给
+    // ScoreProvider：它默认认为查询页可见，不同步的话每次记分都会白跑一次
+    // 整期记录扫描 + 两份榜单聚合。
+    context.read<ScoreProvider>().setAnalysisVisible(
+      _currentIndex == _queryTabIndex,
+    );
     windowManager.addListener(this);
 
     // 状态栏同步面板里的「设置」：设置中心是底部导航的一个 Tab，
@@ -148,19 +170,38 @@ class _HomePageState extends State<HomePage>
   void dispose() {
     _auth.removeListener(_onAuthStateChanged);
     _pageController.dispose();
+    _dashboardVisible.dispose();
+    _queryVisible.dispose();
     super.dispose();
   }
 
   void _switchTab(int newIndex) {
     if (newIndex == _currentIndex) return;
-    _pageController.animateToPage(
+    final arrival = _pageController.animateToPage(
       newIndex,
       duration: const Duration(milliseconds: 300),
       curve: Curves.easeInOut,
     );
+    // 离开哪一页就立刻把它标记为不可见：切换动画要跑 300ms，这期间用户可能
+    // 正好在评分页点了记分，没必要让看不见的页面跟着查库。
+    if (_currentIndex == 0) _dashboardVisible.value = false;
+    if (_currentIndex == _queryTabIndex) _queryVisible.value = false;
     setState(() {
       _currentIndex = newIndex;
     });
+    // 切回：等切换动画结束再放行刷新，别让查库和滑动动画抢帧。
+    if (newIndex == 0 || newIndex == _queryTabIndex) {
+      unawaited(
+        arrival.then((_) {
+          if (!mounted || _currentIndex != newIndex) return;
+          if (newIndex == 0) {
+            _dashboardVisible.value = true;
+          } else {
+            _queryVisible.value = true;
+          }
+        }),
+      );
+    }
   }
 
   Future<void> _showUnlockPage() async {

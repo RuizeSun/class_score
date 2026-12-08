@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:fl_chart/fl_chart.dart';
@@ -9,7 +10,7 @@ import '../../widgets/motion.dart';
 import '../../widgets/student_name_text.dart';
 
 class DashboardPage extends StatefulWidget {
-  const DashboardPage({super.key, this.onOpenQueryTab});
+  const DashboardPage({super.key, this.onOpenQueryTab, this.visible});
 
   /// 点击「最近评分」卡片时请求切换到「查询」Tab。
   ///
@@ -17,6 +18,17 @@ class DashboardPage extends StatefulWidget {
   /// 因此这里不能再 Navigator.push 压成整屏路由，否则用户无法返回；
   /// 改由 HomePage 注入「切 Tab」回调，仪表盘只负责发出通知。
   final VoidCallback? onOpenQueryTab;
+
+  /// 仪表盘当前是否处于可见的 Tab（由 HomePage 注入）。
+  ///
+  /// 为 null 时按「一直可见」处理——单测与任何独立使用都不会因此失效。
+  ///
+  /// 这个信号存在的唯一目的，是**不让看不见的页面继续查库**：记一次分会让
+  /// [ScoreProvider] 发通知，仪表盘要跑六条查询（含两次按周期扫整张
+  /// score_records 的聚合）。用户明明在评分页，这六条查询纯属白跑，却要在
+  /// 滑动/淡入动画的同一段帧预算里跟渲染抢时间——这就是「一有动画就卡」的
+  /// 一大来源。改成：不可见时只记一个「该刷新」的脏标记，回到本页再补一次。
+  final ValueListenable<bool>? visible;
 
   @override
   State<DashboardPage> createState() => _DashboardPageState();
@@ -57,9 +69,19 @@ class _DashboardPageState extends State<DashboardPage>
   /// 加载序号：见 [_loadDashboardData] 的并发保护。
   int _loadGeneration = 0;
 
+  /// 当前是否可见（初值取自 [DashboardPage.visible]，见 [initState]）。
+  bool _visible = true;
+
+  /// 不可见期间攒下的「内容已过期」标记：回到本页时只补跑一次。
+  ///
+  /// 用布尔而不是计数器：六条查询无论被通知几次，重跑一次拿到的都是最新状态。
+  bool _reloadPending = false;
+
   @override
   void initState() {
     super.initState();
+    _visible = widget.visible?.value ?? true;
+    widget.visible?.addListener(_onVisibilityChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _scoreProvider = context.read<ScoreProvider>();
       _scoreProvider?.addListener(_onScoreDataChanged);
@@ -67,23 +89,46 @@ class _DashboardPageState extends State<DashboardPage>
       // 避免 AuthProvider 的定时轮询（每 10 秒）触发重复查库。
       _authProvider = context.read<AuthProvider>();
       _authProvider?.addListener(_onAuthScheduleChanged);
-      _loadDashboardData();
+      if (_visible) {
+        _loadDashboardData();
+      } else {
+        _reloadPending = true;
+      }
     });
   }
 
   @override
   void dispose() {
+    widget.visible?.removeListener(_onVisibilityChanged);
     _scoreProvider?.removeListener(_onScoreDataChanged);
     _authProvider?.removeListener(_onAuthScheduleChanged);
     super.dispose();
   }
 
   void _onScoreDataChanged() {
+    if (!_visible) {
+      _reloadPending = true;
+      return;
+    }
     _loadDashboardData();
   }
 
   void _onAuthScheduleChanged() {
     if (_authProvider?.todayEffectiveWeekday == _loadedEffectiveWeekday) return;
+    if (!_visible) {
+      _reloadPending = true;
+      return;
+    }
+    _loadDashboardData();
+  }
+
+  /// 可见态变化：切回来时把离开期间攒下的刷新补跑一次。
+  void _onVisibilityChanged() {
+    final visible = widget.visible?.value ?? true;
+    if (visible == _visible) return;
+    _visible = visible;
+    if (!visible || !_reloadPending) return;
+    _reloadPending = false;
     _loadDashboardData();
   }
 

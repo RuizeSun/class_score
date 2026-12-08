@@ -42,43 +42,97 @@ void main() {
     } catch (_) {}
   });
 
-  test('真实 v11 库升级到 v12：数据一行不变、零伪变更、照常能记账', () async {
+  test('真实 v11 库升级到 v13：数据一行不变、零伪变更、索引到位、照常能记账', () async {
     final db = await DatabaseHelper.instance.database;
 
     // 1. 迁移确实跑了，且库是好的。
-    final version = (await db.rawQuery('PRAGMA user_version')).first.values.first;
-    expect(version, 12);
-    final integrity =
-        (await db.rawQuery('PRAGMA integrity_check')).first.values.first;
+    final version = (await db.rawQuery(
+      'PRAGMA user_version',
+    )).first.values.first;
+    expect(version, 13);
+
+    // v13：两条 score_records 索引都在（缺了就等于「升级成功但性能没生效」）。
+    final indexes = (await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type='index' "
+      "AND name LIKE 'idx_score_records_%'",
+    )).map((r) => r['name'] as String).toSet();
+    expect(
+      indexes,
+      containsAll([
+        'idx_score_records_target',
+        'idx_score_records_period_time',
+      ]),
+    );
+    final integrity = (await db.rawQuery(
+      'PRAGMA integrity_check',
+    )).first.values.first;
     expect('$integrity'.toLowerCase(), 'ok');
 
     // 2. 业务数据量与快照一致（快照里就是这些数）。
-    expect((await db.rawQuery('SELECT COUNT(*) c FROM students')).first['c'], 49);
+    expect(
+      (await db.rawQuery('SELECT COUNT(*) c FROM students')).first['c'],
+      49,
+    );
     expect((await db.rawQuery('SELECT COUNT(*) c FROM groups')).first['c'], 9);
-    expect((await db.rawQuery('SELECT COUNT(*) c FROM score_records')).first['c'], 1408);
-    expect((await db.rawQuery('SELECT COUNT(*) c FROM score_record_logs')).first['c'], 1366);
-    expect((await db.rawQuery('SELECT COUNT(*) c FROM score_record_archives')).first['c'], 4);
-    expect((await db.rawQuery('SELECT COUNT(*) c FROM course_schedule')).first['c'], 53);
-    expect((await db.rawQuery('SELECT COUNT(*) c FROM schedule_adjustment')).first['c'], 2);
-    expect((await db.rawQuery('SELECT COUNT(*) c FROM sync_entity_index')).first['c'], 2898);
+    expect(
+      (await db.rawQuery('SELECT COUNT(*) c FROM score_records')).first['c'],
+      1408,
+    );
+    expect(
+      (await db.rawQuery(
+        'SELECT COUNT(*) c FROM score_record_logs',
+      )).first['c'],
+      1366,
+    );
+    expect(
+      (await db.rawQuery(
+        'SELECT COUNT(*) c FROM score_record_archives',
+      )).first['c'],
+      4,
+    );
+    expect(
+      (await db.rawQuery('SELECT COUNT(*) c FROM course_schedule')).first['c'],
+      53,
+    );
+    expect(
+      (await db.rawQuery(
+        'SELECT COUNT(*) c FROM schedule_adjustment',
+      )).first['c'],
+      2,
+    );
+    expect(
+      (await db.rawQuery(
+        'SELECT COUNT(*) c FROM sync_entity_index',
+      )).first['c'],
+      2898,
+    );
 
     // 3. 新列都加上了。
-    final logCols = (await db.rawQuery('PRAGMA table_info(score_record_logs)'))
-        .map((r) => r['name'] as String)
-        .toSet();
-    final archiveCols = (await db.rawQuery('PRAGMA table_info(score_record_archives)'))
-        .map((r) => r['name'] as String)
-        .toSet();
+    final logCols = (await db.rawQuery(
+      'PRAGMA table_info(score_record_logs)',
+    )).map((r) => r['name'] as String).toSet();
+    final archiveCols = (await db.rawQuery(
+      'PRAGMA table_info(score_record_archives)',
+    )).map((r) => r['name'] as String).toSet();
     expect(logCols, contains('record_uid'));
-    expect(archiveCols, containsAll(['record_uid', 'target_uid', 'score_item_uid']));
+    expect(
+      archiveCols,
+      containsAll(['record_uid', 'target_uid', 'score_item_uid']),
+    );
 
     // 4. 迁移没有凭空造出待发布变更。
-    expect(await SyncRepository.instance.pendingCount(), 0,
-        reason: '升级本身不是一次编辑：补值 UPDATE 会触发 sync_au 触发器');
+    expect(
+      await SyncRepository.instance.pendingCount(),
+      0,
+      reason: '升级本身不是一次编辑：补值 UPDATE 会触发 sync_au 触发器',
+    );
 
     // 5. 升级后照常能记账：新增一条学生，应产生 1 条待发布变更。
-    final gid = (await db.rawQuery('SELECT id FROM groups ORDER BY id LIMIT 1'))
-        .first['id'] as int;
+    final gid =
+        (await db.rawQuery(
+              'SELECT id FROM groups ORDER BY id LIMIT 1',
+            )).first['id']
+            as int;
     await DatabaseHelper.instance.insertStudent({
       'name': '升级后新增',
       'student_number': 'upg-1',

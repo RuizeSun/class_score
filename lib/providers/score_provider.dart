@@ -20,6 +20,22 @@ class ScoreProvider extends ChangeNotifier {
   int? _filterGroupId;
   int? get filterGroupId => _filterGroupId;
 
+  /// 「查询」Tab 是否在前台。由 [StatisticsAnalysisPage] 通过
+  /// [setAnalysisVisible] 维护；默认 true（独立使用 / 单测里行为不变）。
+  bool _analysisVisible = true;
+
+  /// 记录/榜单数据是否已经落后于数据库。
+  ///
+  /// 记分发生在「评分」Tab，而 [_recordsWithName] 与两份榜单**只被「查询」
+  /// Tab 读取**——用户在评分页记分时它们根本没人看。以前每次记分都照样跑
+  /// [loadRecords] + [loadStatistics]（四次查询，其中一次是把整期记录全取
+  /// 出来），既白费一次整表扫描，又让「查询」Tab 的右栏在不可见时重建一遍。
+  /// 现在不可见时只置脏标记，等用户真的切过去再补。
+  bool _analysisStale = false;
+
+  /// 记录/榜单数据是否落后（「查询」Tab 切回来时据此决定要不要补一次刷新）。
+  bool get analysisStale => _analysisStale;
+
   // 当前评分周期
   int _currentPeriod = 1;
   int get currentPeriod => _currentPeriod;
@@ -278,9 +294,12 @@ class ScoreProvider extends ChangeNotifier {
     final ids = await DatabaseHelper.instance.insertScoreRecordsReturningIds(
       records,
     );
-    for (var i = 0; i < ids.length; i++) {
-      await _logRecordCreate(ids[i], records[i]);
-    }
+    // 一次写完这批「新增」历史：以前是每条「查 uid + 插日志」两次往返，
+    // 60 人就是 120 次（低配机上接近半秒的干等）。写进去的行完全一致。
+    await DatabaseHelper.instance.insertScoreRecordLogs([
+      for (var i = 0; i < ids.length; i++)
+        if (i < records.length) _createLogRow(ids[i], records[i]),
+    ]);
     await _reloadAfterScoreMutation();
     return ids.length;
   }
@@ -440,16 +459,13 @@ class ScoreProvider extends ChangeNotifier {
     return '0.0';
   }
 
-  /// 记录一条“新增”历史。
-  Future<void> _logRecordCreate(int id, Map<String, dynamic> map) async {
+  /// 拼一行「新增」修改历史（不含 uid：uid 由写入方按行号现查现带）。
+  ///
+  /// 记录此刻还在，uid 必须现在取：等发布时这行可能已被删除，那时
+  /// sync_entity_index 里的映射已被触发器抹掉，再翻只能得到 null。
+  Map<String, dynamic> _createLogRow(int id, Map<String, dynamic> map) {
     final score = (map['score'] as num).toDouble();
-    // 记录此刻还在，uid 必须现在取：等发布时这行可能已被删除，
-    // 那时 sync_entity_index 里的映射已被触发器抹掉，再翻只能得到 null。
-    final recordUid = await DatabaseHelper.instance.entityUidOf(
-      'score_records',
-      id,
-    );
-    await DatabaseHelper.instance.insertScoreRecordLog({
+    return {
       'record_id': id,
       'action_type': 'create',
       'field': null,
@@ -458,7 +474,14 @@ class ScoreProvider extends ChangeNotifier {
       'content': '新增评分记录（分值 ${_scoreLabel(score)}）',
       'log_time':
           (map['create_time'] as String?) ?? DateTime.now().toIso8601String(),
-    }, recordUid: recordUid);
+    };
+  }
+
+  /// 记录一条“新增”历史（单条路径：内部同样走批量写入，只有 3 次往返）。
+  Future<void> _logRecordCreate(int id, Map<String, dynamic> map) async {
+    await DatabaseHelper.instance.insertScoreRecordLogs([
+      _createLogRow(id, map),
+    ]);
   }
 
   /// 通用：更新单条评分记录字段，并在变更时写入修改历史。
@@ -650,6 +673,33 @@ class ScoreProvider extends ChangeNotifier {
   /// 低配一体机上刚记完一次分就要连跑十二次 SQLite 查询。现在先把两份数据都
   /// 查完，再统一通知一次。
   Future<void> _reloadAfterScoreMutation() async {
+    if (!_analysisVisible) {
+      // 「查询」Tab 不在前台：两份数据没人看，先记账，切过去再补。
+      // 仍然要 notifyListeners —— 评分页自己的窄订阅（周期/计分规则）和
+      // 其它监听者需要知道「有一次写操作发生了」。
+      _analysisStale = true;
+      notifyListeners();
+      return;
+    }
+    await loadRecords(notify: false);
+    await loadStatistics(groupId: _filterGroupId, notify: false);
+    _analysisStale = false;
+    notifyListeners();
+  }
+
+  /// 由「查询」Tab 上报自己的可见性。
+  ///
+  /// **不在这里自动补刷新**：页面自己会在切回来时调用 [refreshAnalysisIfStale]，
+  /// 这样刷新的时机由页面掌控（切换动画结束后再查，别和动画抢帧）。
+  void setAnalysisVisible(bool visible) {
+    if (_analysisVisible == visible) return;
+    _analysisVisible = visible;
+  }
+
+  /// 「查询」Tab 切回前台时补一次刷新；数据不脏就什么都不做（零查询）。
+  Future<void> refreshAnalysisIfStale() async {
+    if (!_analysisStale) return;
+    _analysisStale = false;
     await loadRecords(notify: false);
     await loadStatistics(groupId: _filterGroupId, notify: false);
     notifyListeners();

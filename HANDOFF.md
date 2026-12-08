@@ -2,7 +2,7 @@
 
 ## 元信息
 
-- last_verified：2026-12-07，**自动更新安装脚本加固**（复制重试 6 次 / 失败回滚并重启 / 快照覆盖 data 程序文件 / 超时 kill 脚本 / 失败也留日志；`flutter analyze lib test` 47 条 0 error、`flutter test` 419 条全绿。另云端 53 对象备份校验全过、seq 1-25 重放与快照一致、1.7.2 的 v12 修复真机已验证）。2026-12-06 升级路径实测（真实 v11 快照 / v10 备份 / 反推 v10 形态：既有表逐行比对一行不变、新列全 NULL、迁移幂等、失败整体回滚、只读库不换库）+ 1.7.2 发版核验（CI run 47667240764 双 success；release.zip 13,894,884 B、sha256 `3416128e…6294d` 与 .sha256 / API digest / Gitee latest.json 四方一致；tag 1.7.2=dc5de03）。
+- last_verified：2026-12-08，**非玻璃卡顿五项 + 库版本 13**（①榜单改 `ListView.builder` 懒加载：1800 人首帧 6.5s→93ms；②`InlineLoadingBar` 加 `RepaintBoundary`：320ms 内内容重绘 20→0；③评分页学生卡实例缓存：120 人点选 41.8→26.9ms；④两处「看不见的页面不许查库」门禁；⑤批量写改 `db.batch()`：批量记 60 人 166→15ms。v13 给 `score_records` 补两条索引：学生总分聚合 51→25ms、小组 55→29ms、「最近 N 条」16→0ms。`flutter analyze lib test` 47 条 0 error、`flutter test` 434 条（433 过 + 1 跳过）全绿；升级路径在真实 v11 快照副本上实测：8 张业务表逐行不变、integrity ok、幂等、建索引失败整体回滚、`EXPLAIN QUERY PLAN` 确认索引真被用上。此前：2026-12-07 自动更新安装脚本加固（重试 6 次 / 失败回滚并重启 / 快照覆盖 data 程序文件 / 超时 kill 脚本 / 失败也留日志）；2026-12-06 v12 升级路径实测 + 1.7.2 发版核验（CI run 47667240764 双 success）。
 
 ## 一句话
 
@@ -10,8 +10,8 @@ Flutter(Windows) 班级量化评分桌面应用：数据存本地 SQLite，PIN+U
 
 ## 目录地图
 
-- `lib/main.dart` 入口/Provider 注册/托盘浮窗/`_beginStartup`；`lib/pages/{core,dashboard,score,analysis,settings,student,desktop_bar}`；`lib/providers/` 7 个 ChangeNotifier；`lib/models/` 手写 toMap/fromMap；`database_helper.dart` 库版本 **12**，设置存 app_settings
-- `lib/services/` 窗口/托盘/天气/备份/导入/更新/heavy_compute/sync/trusted_roots；`lib/widgets/` glass_*；`windows/runner/` C++；`test/` 412 例
+- `lib/main.dart` 入口/Provider 注册/托盘浮窗/`_beginStartup`；`lib/pages/{core,dashboard,score,analysis,settings,student,desktop_bar}`；`lib/providers/` 7 个 ChangeNotifier；`lib/models/` 手写 toMap/fromMap；`database_helper.dart` 库版本 **13**，设置存 app_settings
+- `lib/services/` 窗口/托盘/天气/备份/导入/更新/heavy_compute/sync/trusted_roots；`lib/widgets/` glass_*；`windows/runner/` C++；`test/` 434 例（433 过 + 1 跳过）
 
 ## 核心链路
 
@@ -31,6 +31,8 @@ sqflite_common_ffi / fl_chart,csv,excel,file_picker / window_manager,desktop_mul
 - **玻璃 blur 只给「底下真有东西」的面**：成排控件用 `denseGlassButtonSettings`（blur:0）；只有状态栏胶囊、下拉浮层、解锁卡片、同步浮窗用完整 blur。**frost 必须保留 6**（归零不省性能，还会让玻璃裂两层）。课表进度条用 `PaintProgressBar`。U 盘用 Win32 `GetLogicalDrives`+`GetDriveType`，密钥比对读内存 `_usbKeys`。
 
 - `_reloadAfterScoreMutation` 只 notify 一次；评分页 `context.select`；桌面条按 `_renderSignature` 去重（**新增字段必须加进签名**）。
+- **看不见的页面不许查库**（2026-12-08，勿回退）：仪表盘 `DashboardPage.visible`（HomePage `_dashboardVisible`）与「查询」Tab `ScoreProvider.setAnalysisVisible`（`_queryVisible`）。不可见时记分只置脏标记（`_reloadPending` / `_analysisStale`）并 notify，切回时补一次（`refreshAnalysisIfStale()`）；两者都在**切换动画结束后**才放开刷新，别让查库和滑动抢帧。记分从 10~11 次往返降到只写库。
+- **批量写一律用 `db.batch()`**，别在 `transaction` 里逐条 `txn.insert`：每条操作 = 一次跨 isolate 消息（批量记 60 人曾 166ms，改后 15ms）。触发器逐条捕获行为不变（`test/batch_write_test.dart` 守）。
 
 ## 计算与 UI 分离（勿回退）
 
@@ -42,7 +44,7 @@ sqflite_common_ffi / fl_chart,csv,excel,file_picker / window_manager,desktop_mul
 
 - **Flutter 钉 3.47.9**：3.50.x 在课表浮窗必现 `0xc0000005`。
 - 库打不开**只对坏库自愈**（NOTADB 26 / CORRUPT 11 / malformed）：留档 `broken-*` → 试最近备份 → 兜底空库。**被占用/只读/无权限一律 rethrow，绝不改名换库**；替换前后删 -wal/-shm/-journal。启动不许停在转圈：`_beginStartup` 包 try/catch 落 `_StartupErrorPage`，新增 Provider 的 init 留这层。
-- **迁移加列失败必须抛错**：v12 给 `score_record_logs` / `score_record_archives` 加 uid 列，ALTER 的异常不能吞——吞了就会「版本升到 12、列却缺」，之后每条引用该列的 SQL 都报 no such column，升级「成功」了功能却是坏的。加列后逐列校验，缺列就抛 → sqflite 回滚整个 onUpgrade 事务 → 库停在旧版原样（只抛错，不改名不换库）。实测见 `test/upgrade_path_test.dart`。
+- **迁移加列/建索引失败必须抛错**：v12 给 `score_record_logs`/`score_record_archives` 加 uid 列时，ALTER 异常若被吞，版本照样升、列却缺，之后每条引用该列的 SQL 都报 no such column。加列后逐列校验，缺列就抛 → sqflite 回滚整个 onUpgrade 事务 → 库停在旧版原样（只抛错，不改名不换库）。**v13 建索引同理**：建完回查 `sqlite_master`，缺一条就抛。实测见 `test/upgrade_path_test.dart`（含 `EXPLAIN QUERY PLAN` 断言索引真被用上）。
 - `restoreBackup`：校验 → 留档 → 替换 → 失败回滚。`archivePrevious:true` 时旧库存成 `discarded-*` 且**不受 50 份上限清理**。`importFromJson` 整段一个事务；`app_settings.value` 一律 `toString()` 降级。
 - **自动更新安装脚本（`_updaterScript`，独立 PowerShell 进程）四条红线**（2026-12-07 一体机「更新完仍是旧版」定位）：①覆盖失败（exe 被旧进程/杀软占用）必须**重试 6 次**，仍失败就回滚并重启旧版——不能直接 throw 把目录留在「新 app.so+旧 exe」的半新半旧状态（应用再也起不来）；②**catch 分支也要回滚+重启应用+复制日志出去**；③快照必须覆盖 `data/` 下**程序文件**（app.so/icudtl.dat/flutter_assets），只排除 `data/score.db` 与 `backups/`，否则回滚会让 Dart 与原生版本错配；④Dart 侧轮询超时（30 秒）后**必须 `helperProcess.kill()`**，否则脚本变孤儿、等主进程退出后自己换文件（用户点了「取消更新」后关应用反而弹出新版本）。守卫 `test/update_helper_script_test.dart`（7 条：纯 ASCII / 无 `'''` / 有重试 / catch 回滚重启 / 快照覆盖 data / 有 kill / 有 -LogCopy）。解压阶段要给 onStage 文案。
 ## 多端同步（S3 兼容）
@@ -76,7 +78,7 @@ sqflite_common_ffi / fl_chart,csv,excel,file_picker / window_manager,desktop_mul
 
 - 加 Tab：`pages/` 新建 → `home_page.dart` 的 `_pages`/destinations；查询页联动用 `externalFilter`/`onClearExternalFilter`。
 - 加设置子页：`settings_hub_page.dart` 枚举/副标题/标题/构建四处都加（switch 穷举）；页内跳转用静态钩子。
-- 改状态：`providers/`，新 Provider 在 `main.dart` 注册。改模型：`models/` + `_onCreate`/`_onUpgrade` 且 version 递增（当前 12）。
+- 改状态：`providers/`，新 Provider 在 `main.dart` 注册。改模型：`models/` + `_onCreate`/`_onUpgrade` 且 version 递增（当前 13）。
 - 按钮用 `glass_buttons.dart`，选择控件用 `glass_controls.dart`；勿直接用 Material 按钮/开关。
 - **设置页一律液态玻璃**：分组 `SettingsGroupCard`/表单 `SettingsPanelCard`（`pages/settings/settings_glass.dart`），行用 `GlassListTile`/`GlassSwitchTile`/`GlassCheckboxTile`/`GlassRadioTile`，弹窗 `GlassDialog.show`/`confirmSettings`/`showGlassPanel`，单选 `GlassMenu`（非 `SimpleDialog`），提示 `showSettingsMessage`（非 `SnackBar`）。**禁止** `ListTile`/`AlertDialog`/`SimpleDialog`/`SwitchListTile`/`TextButton`/`Card`/`Divider`/`AppBar`/`showSnackBar`——`test/settings_material_free_test.dart` 报红。
 - 实心卡（`GlassSurfaceStyle.solid`）里的玻璃按钮必须包一层 `GlassOnSolid`，否则 `GlassButton` 会退化成纯色填充（debug 下还会打印 warn）。
