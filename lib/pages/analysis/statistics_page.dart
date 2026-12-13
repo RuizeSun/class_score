@@ -10,6 +10,7 @@ import '../../providers/group_provider.dart';
 import '../../providers/student_provider.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/personalization_provider.dart';
+import '../../theme/app_theme.dart';
 import '../../utils/ranking.dart';
 import '../../widgets/glass_buttons.dart';
 import '../../widgets/glass_controls.dart';
@@ -259,7 +260,7 @@ class _StatisticsViewState extends State<StatisticsView>
         children: [
           // 以下三块是固定的页头与工具栏：不随榜单滚动，也不必每次重建。
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+            padding: const EdgeInsets.fromLTRB(16, appPageTopPadding, 16, 0),
             child: Align(
               alignment: Alignment.topCenter,
               child: ConstrainedBox(

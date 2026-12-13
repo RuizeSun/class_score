@@ -10,6 +10,7 @@ import '../../providers/score_provider.dart';
 import '../../providers/score_item_provider.dart';
 import '../../models/student.dart';
 import '../../providers/auth_provider.dart';
+import '../../theme/app_theme.dart';
 import '../../widgets/glass_buttons.dart';
 import '../../widgets/glass_controls.dart';
 import '../../widgets/glass_inputs.dart';
@@ -704,7 +705,7 @@ class _ScoreInputPageState extends State<ScoreInputPage>
       body: Stack(
         children: [
           SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 80),
+            padding: const EdgeInsets.fromLTRB(16, appPageTopPadding, 16, 80),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [

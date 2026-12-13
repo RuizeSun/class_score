@@ -245,7 +245,9 @@ class _SettingsHubPageState extends State<SettingsHubPage>
     return SizedBox(
       width: _sidebarWidth,
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(8, 12, 8, 12),
+        // 顶部与右侧内容区的页头对齐（见 SettingsLayout.headerPadding），
+        // 否则左栏第一张卡片比右边标题高一截，整页看着是歪的。
+        padding: const EdgeInsets.fromLTRB(8, appPageTopPadding - 4, 8, 12),
         children: [
           SettingsGroupCard(
             // 行被 AnimatedContainer 包了一层，组件就推断不出「前一行有

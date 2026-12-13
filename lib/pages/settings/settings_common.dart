@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../../theme/app_theme.dart';
+
 /// 设置 Tab 的统一布局常量。
 ///
 /// 设置页下的所有分项共用同一套页头、外边距与空状态样式，
@@ -8,7 +10,15 @@ class SettingsLayout {
   SettingsLayout._();
 
   /// 页头外边距（标题 / 说明 / 操作区共用）。
-  static const EdgeInsets headerPadding = EdgeInsets.fromLTRB(16, 16, 16, 0);
+  ///
+  /// 顶部用全站统一的 [appPageTopPadding]：设置页没有 AppBar，标题原本只离
+  /// 窗口上沿 16pt，比评分/统计页还挤，切 Tab 时标题会往上跳一截。
+  static const EdgeInsets headerPadding = EdgeInsets.fromLTRB(
+    16,
+    appPageTopPadding,
+    16,
+    0,
+  );
 
   /// 内容区外边距，同时作为工具栏与列表的水平 gutter。
   static const EdgeInsets contentPadding = EdgeInsets.fromLTRB(16, 0, 16, 16);

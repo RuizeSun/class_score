@@ -6,6 +6,7 @@ import '../../database/database_helper.dart';
 import '../../models/schedule_adjustment.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/score_provider.dart';
+import '../../theme/app_theme.dart';
 import '../../widgets/motion.dart';
 import '../../widgets/student_name_text.dart';
 
@@ -346,7 +347,14 @@ class _DashboardPageState extends State<DashboardPage>
           slivers: [
             // 卡片网格 — 磁贴设计系统
             SliverPadding(
-              padding: const EdgeInsets.all(24),
+              // 顶部留白走全站统一值（见 [appPageTopPadding]），左右/底部仍是
+              // 本页栅格的 24：三列宽度按 (宽-48-40)/3 算，改水平边距会换列数。
+              padding: const EdgeInsets.fromLTRB(
+                24,
+                appPageTopPadding,
+                24,
+                24,
+              ),
               sliver: SliverGrid(
                 gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
                   // 1280x960 固定尺寸下实现 3 列: (1280-48-40)/3 ≈ 397

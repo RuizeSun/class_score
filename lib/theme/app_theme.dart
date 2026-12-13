@@ -8,6 +8,17 @@ import 'package:flutter/material.dart';
 /// 这里收成一个函数，凡是要显式画底色（含抽屉、二级页）的地方都走它。
 Color appPageBackground(ColorScheme scheme) => scheme.surface;
 
+/// 各 Tab 页面内容区的**顶部统一留白**。
+///
+/// 页面底部常驻一条悬浮玻璃导航栏（约 80pt 的让位），而顶部原本各页各写
+/// 一套：评分页 16、统计页 16、设置页 16、仪表盘 24。结果第一行控件几乎
+/// 贴着窗口上沿，上下留白一头轻一头重，视觉上「上面挤、下面空」。
+///
+/// 这里收成一个值：所有 Tab 的**首个内容块**顶部都用它，四栏切来切去时
+/// 首行控件的纵向位置也不会跳。注意它只作用于滚动内容的顶部，不参与
+/// 左右 gutter（水平边距各页仍按自身栅格走）。
+const double appPageTopPadding = 28;
+
 /// 把 `MaterialApp` 的「兜底文本样式」换成本应用的正文样式。
 ///
 /// 坑在哪：`MaterialApp` 会向 `WidgetsApp` 传一份 `textStyle: _errorTextStyle`
