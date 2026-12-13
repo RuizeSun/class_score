@@ -27,6 +27,13 @@
 
 - 四个 Tab 首个内容块统一引用 `appPageTopPadding = 28`（`lib/theme/app_theme.dart`，紧邻 `appPageBackground`）。主页用 SliverPadding（左右/底仍 24，否则三列网格会换列）、评分页 SingleChildScrollView、统计页页头 Padding、设置页 `SettingsLayout.headerPadding`（左栏 ListView 用 28-4 与右侧页头对齐）。新增 Tab 页必须用这个常量，不要写死数字。
 
+## CI 环境坑（2026-12-14 遇到）
+
+- `windows-latest` 已切到 `windows-2025-vs2026` 镜像，**PATH 里没有 `unzip`、Git 的 `usr/bin/unzip.exe` 也不存在**。`subosito/flutter-action` 的 `setup.sh` 第 54 行 `unzip -q -o ... -d ...` 直接 exit 127，日志只有一行 `unzip: command not found`，跟代码零关系。
+- 已在 `build-windows` 的 `setup-java` 之后加一步 `Ensure unzip is available`：PATH 有就用；Git 有就用 Git 的；都没有就用 Windows 自带 `tar.exe`（bsdtar，能解 zip）生成一个只实现 `unzip -q -o <zip> -d <dir>` 的 shim 写进 `GITHUB_PATH`。
+- 两个坑：①**不要改成固定 `runs-on: windows-2024`**（镜像会退役，问题原样回来）；②**写 shim 时不能用 PowerShell heredoc `@'…'@`**——heredoc 内容从第 1 列开始，会把 YAML 块标量撑坏导致 workflow 解析失败；必须用字符串数组逐行拼再 `-join`。
+- 发版被这一步打断时，tag 与 Release 都没生成，改完 CI 后用 `git commit --allow-empty -m 'build: x.y.z'` 重新触发即可（pubspec 不用再动）。
+
 ## 发版要点（不变）
 
 - pubspec 版本号与 build 号各 +1 → 工作提交 → 单独一个 commit 首行 `build: <版本号>` 只动 pubspec → 推 main → CI 打 tag 发 Release（`release.zip` + `release.zip.sha256`）→ 第二个 job mirror-gitee 并写 update 分支 latest.json。只有 `build:` 开头的 commit 才触发发版。
