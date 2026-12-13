@@ -37,7 +37,11 @@ jobs:
             # "unzip: command not found"，跟代码无关）。1.7.5 首次遇到。
             #
             # 不要改成固定 runs-on: windows-2024——镜像迟早退役，问题会原样回来。
-            # 镜像里的 Git 一定带 usr\bin\unzip.exe，把那个目录放进 PATH 即可。
+            # 也不要指望 Git 自带的 usr\bin\unzip.exe：该镜像里这个文件也不存在
+            # （已验证，第一版兜底就是栽在这里）。
+            #
+            # 所以垫片走 Windows 自带 tar.exe —— 它是 bsdtar，能直接解 zip。
+            # 只实现 setup.sh 用到的形制：unzip -q -o <zip> -d <dir>。
             - name: Ensure unzip is available
               shell: pwsh
               run: |
@@ -45,13 +49,43 @@ jobs:
                     Write-Output "unzip 已在 PATH 中"
                     exit 0
                   }
-                  $gitUsrBin = Join-Path $env:ProgramFiles "Git\usr\bin"
-                  if (-not (Test-Path (Join-Path $gitUsrBin "unzip.exe"))) {
-                    Write-Error "既没有 unzip 也没有 $gitUsrBin\unzip.exe"
+
+                  $gitUnzip = Join-Path $env:ProgramFiles "Git\usr\bin\unzip.exe"
+                  if (Test-Path $gitUnzip) {
+                    Write-Output "使用 Git 自带的 unzip：$gitUnzip"
+                    Add-Content -Path $env:GITHUB_PATH -Value (Split-Path $gitUnzip)
+                    exit 0
+                  }
+
+                  $tar = Join-Path $env:SystemRoot "System32\tar.exe"
+                  if (-not (Test-Path $tar)) {
+                    Write-Error "既没有 unzip 也没有 $tar，无法解压 Flutter SDK"
                     exit 1
                   }
-                  Write-Output "使用 Git 自带的 unzip：$gitUsrBin"
-                  Add-Content -Path $env:GITHUB_PATH -Value $gitUsrBin
+
+                  $shimDir = Join-Path $env:RUNNER_TEMP "unzip-shim"
+                  New-Item -ItemType Directory -Path $shimDir -Force | Out-Null
+                  # 注意：这里必须用字符串数组逐行拼，不能用 @'…'@  heredoc——
+                  # heredoc 的内容会从第 1 列开始，直接把 YAML 的块标量撑坏。
+                  $shimLines = @(
+                    '#!/bin/sh'
+                    '# shim for subosito/flutter-action setup.sh: unzip -q -o <zip> -d <dir>'
+                    'dest="."'
+                    'src=""'
+                    'while [ $# -gt 0 ]; do'
+                    '  case "$1" in'
+                    '    -d) dest="$2"; shift 2 ;;'
+                    '    -*) shift ;;'
+                    '    *) src="$1"; shift ;;'
+                    '  esac'
+                    'done'
+                    'src_w=$(cygpath -w "$src" 2>/dev/null || echo "$src")'
+                    'dest_w=$(cygpath -w "$dest" 2>/dev/null || echo "$dest")'
+                    'exec "$SYSTEMROOT/System32/tar.exe" -xf "$src_w" -C "$dest_w"'
+                  )
+                  Set-Content -Path (Join-Path $shimDir 'unzip') -Value ($shimLines -join "`n") -Encoding ascii
+                  Add-Content -Path $env:GITHUB_PATH -Value $shimDir
+                  Write-Output "使用 tar 垫片：$shimDir"
 
             # 版本固定（勿改回 channel: stable）：
             # Flutter 3.50.x 的 Windows 引擎在「桌面课表浮窗」这条路径上会
