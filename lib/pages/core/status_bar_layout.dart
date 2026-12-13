@@ -31,16 +31,23 @@ class StatusBarMetrics {
   /// 解锁模糊层会把这个圆角矩形从整窗中「挖空」，于是清晰区边界正好落在
   /// 胶囊自身的轮廓上：既不会像水平直切那样把胶囊底部和它的投影切断，
   /// 模糊背景与状态栏之间也不再有突兀的横向硬边。
-  static RRect clarityRRect(Size windowSize) {
-    final rect = Rect.fromLTWH(
-      inset - _clarityBleed,
-      inset - _clarityBleed,
-      windowSize.width - (inset - _clarityBleed) * 2,
-      height + _clarityBleed * 2,
-    );
+  ///
+  /// [barRect] 是胶囊当前**实际**占据的矩形。早期版本这里按「状态栏永远在
+  /// 顶部、宽度撑满、高 40」写死；导航与状态栏合并成底部一条大胶囊之后，
+  /// 那个假设不成立——挖空会落在窗口顶部一块空白处，真正的胶囊反而被糊掉。
+  /// 现在由调用方传入胶囊的实测矩形，两种布局都成立。
+  static RRect clarityRRect(Size windowSize, {Rect? barRect}) {
+    final rect = barRect ??
+        Rect.fromLTWH(
+          inset,
+          inset,
+          windowSize.width - inset * 2,
+          height,
+        );
+    final radius = rect.height / 2;
     return RRect.fromRectAndRadius(
-      rect,
-      const Radius.circular(radius + _clarityBleed),
+      rect.inflate(_clarityBleed),
+      Radius.circular(radius + _clarityBleed),
     );
   }
 }

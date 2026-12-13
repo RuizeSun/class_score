@@ -26,6 +26,7 @@ class HomeStatusBar extends StatelessWidget {
     required this.onShowUsbKey,
     required this.onLock,
     this.showSyncButton,
+    this.bare = false,
   });
 
   /// 是否已解锁：决定胶囊配色与右侧按钮组。
@@ -48,6 +49,13 @@ class HomeStatusBar extends StatelessWidget {
   /// 默认由 [SyncService.configured] 决定——用户还没配好对象存储时，
   /// 状态栏不该多出一个不知道干什么的图标。测试里可直接传值。
   final bool? showSyncButton;
+
+  /// 只画内容、不画胶囊外壳。
+  ///
+  /// 给「导航 + 状态栏合并成一条底部栏」那个方案用：外壳（玻璃、投影、
+  /// 裁剪、四周留白）由宿主那条大胶囊提供，这里只交出内部这一排内容，
+  /// 否则会套出「胶囊里的胶囊」。
+  final bool bare;
 
   /// 右侧文字按钮的统一外观。
   ///
@@ -72,6 +80,95 @@ class HomeStatusBar extends StatelessWidget {
     final tint = isUnlocked
         ? Colors.green.withValues(alpha: 0.12)
         : Colors.red.withValues(alpha: 0.12);
+
+    final content = _buildContent(
+      context,
+      accent: accent,
+      tint: tint,
+      forcedSyncVisibility: forcedSyncVisibility,
+    );
+
+    // 合并方案：外壳由宿主（HomeBottomBar 那条大胶囊）提供，这里只交内容，
+    // 且要**紧凑**——底部栏里没有整行的宽度可以浪费，课程名不该撑开一整段
+    // 空白把「解锁」顶到最右边去。
+    if (bare) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            isUnlocked ? Icons.lock_open : Icons.lock,
+            size: 15,
+            color: accent,
+          ),
+          const SizedBox(width: 4),
+          Text(
+            isUnlocked ? '已解锁' : '已锁定',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+              color: accent,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Container(
+            width: 1,
+            height: 14,
+            color: Colors.grey.withValues(alpha: 0.3),
+          ),
+          const SizedBox(width: 10),
+          Icon(Icons.school, size: 15, color: Colors.blue.shade700),
+          const SizedBox(width: 4),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 180),
+            child: Text(
+              '课程：${currentCourseName ?? '无'}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: Colors.blue.shade700,
+              ),
+            ),
+          ),
+          // 同步按钮：只有**配置过**才出现。
+          ListenableBuilder(
+            listenable: SyncService.instance,
+            builder: (context, _) {
+              final visible =
+                  forcedSyncVisibility ?? SyncService.instance.configured;
+              if (!visible) return const SizedBox.shrink();
+              return const Padding(
+                padding: EdgeInsets.only(left: 6),
+                child: SyncStatusButton(),
+              );
+            },
+          ),
+          const SizedBox(width: 8),
+          if (!isUnlocked)
+            TextButton.icon(
+              onPressed: onUnlock,
+              icon: const Icon(Icons.lock_open, size: 14),
+              label: const Text('解锁', style: TextStyle(fontSize: 12)),
+              style: _actionStyle(Colors.red),
+            )
+          else ...[
+            TextButton.icon(
+              onPressed: onShowUsbKey,
+              icon: const Icon(Icons.usb, size: 14),
+              label: const Text('密钥', style: TextStyle(fontSize: 12)),
+              style: _actionStyle(Colors.indigo),
+            ),
+            TextButton.icon(
+              onPressed: onLock,
+              icon: const Icon(Icons.lock, size: 14),
+              label: const Text('上锁', style: TextStyle(fontSize: 12)),
+              style: _actionStyle(Colors.orange),
+            ),
+          ],
+        ],
+      );
+    }
 
     return Padding(
       padding: const EdgeInsets.all(StatusBarMetrics.inset),
@@ -120,9 +217,26 @@ class HomeStatusBar extends StatelessWidget {
           child: ClipPath(
             clipper: const ShapeBorderClipper(shape: StadiumBorder()),
             clipBehavior: Clip.antiAlias,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
+            child: content,
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 胶囊里那一排内容（锁状态、课程、同步、操作按钮）。
+  ///
+  /// 抽出来是为了让「只画内容」的 [bare] 模式能复用同一份，不必把这一排
+  /// 写两遍——两遍就会慢慢走样。
+  Widget _buildContent(
+    BuildContext context, {
+    required Color accent,
+    required Color tint,
+    required bool? forcedSyncVisibility,
+  }) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
                 Padding(
                   padding: const EdgeInsets.only(left: 16),
                   child: Row(
@@ -208,11 +322,7 @@ class HomeStatusBar extends StatelessWidget {
                     style: _actionStyle(Colors.orange),
                   ),
                 ],
-              ],
-            ),
-          ),
-        ),
-      ),
+      ],
     );
   }
 }

@@ -28,7 +28,7 @@ const double unlockDimOpacity = 0.12;
 /// 与状态栏之间的衔接也顺着胶囊轮廓走，不会出现横向硬边。
 ///
 /// 返回值为 true 表示解锁成功，null / false 表示面板被关闭或解锁未完成。
-Future<bool?> showUnlockOverlay(BuildContext context) {
+Future<bool?> showUnlockOverlay(BuildContext context, {Rect? barRect}) {
   final auth = context.read<AuthProvider>();
   auth.clearError();
 
@@ -46,7 +46,8 @@ Future<bool?> showUnlockOverlay(BuildContext context) {
     // 的 backdrop 就只剩这层空缓冲，于是卡片滑入期间一点不糊、淡入结束才
     // 突然变糊；再叠上位移还会看到模糊区域跟着卡片从右侧滑进来。
     transitionBuilder: (_, _, _, child) => child,
-    pageBuilder: (_, animation, _) => _UnlockOverlay(animation: animation),
+    pageBuilder: (_, animation, _) =>
+        _UnlockOverlay(animation: animation, barRect: barRect),
   );
 }
 
@@ -55,7 +56,10 @@ Future<bool?> showUnlockOverlay(BuildContext context) {
 /// 模糊层与卡片的动效分开驱动——背景只能「原地」变糊，只有卡片可以位移；
 /// 两者若共用同一个变换，模糊区域就会跟着卡片一起平移。
 class _UnlockOverlay extends StatefulWidget {
-  const _UnlockOverlay({required this.animation});
+  const _UnlockOverlay({required this.animation, this.barRect});
+
+  /// 状态栏胶囊当前的实际矩形；为 null 时按传统的「顶部条」算。
+  final Rect? barRect;
 
   /// 弹窗路由的过渡进度：进场 0 → 1，退场 1 → 0。
   final Animation<double> animation;
@@ -104,6 +108,19 @@ class _UnlockOverlayState extends State<_UnlockOverlay> {
 
   @override
   Widget build(BuildContext context) {
+    // 状态栏胶囊当前的实际位置：由宿主传入（顶部条 / 底部合并条两种布局
+    // 都成立）。没传就按传统的顶部条算。
+    final barRect = widget.barRect ??
+        Rect.fromLTWH(
+          StatusBarMetrics.inset,
+          StatusBarMetrics.inset,
+          MediaQuery.sizeOf(context).width - StatusBarMetrics.inset * 2,
+          StatusBarMetrics.height,
+        );
+
+    // 卡片贴在胶囊的内侧：胶囊在顶部就往下挂，在底部就往上托。
+    final barOnTop = barRect.center.dy < MediaQuery.sizeOf(context).height / 2;
+
     return Stack(
       children: [
         // 背景：整窗模糊 + 轻微暗化，模糊强度与暗化程度都随进场进度从 0
@@ -121,7 +138,7 @@ class _UnlockOverlayState extends State<_UnlockOverlay> {
               final progress = _blurProgress.value;
               return ClipPath(
                 key: const ValueKey<String>('unlock-blur-clip'),
-                clipper: const _StatusBarCutOutClipper(),
+                clipper: _StatusBarCutOutClipper(barRect: barRect),
                 // 手势检测器必须放在 ClipPath 之内：RenderClipPath.hitTest
                 // 会先判断点是否落在裁剪路径里，放在里面才能让「被挖空的
                 // 状态栏区域」不参与命中测试——点状态栏胶囊既不会关闭面板，
@@ -146,8 +163,8 @@ class _UnlockOverlayState extends State<_UnlockOverlay> {
             },
           ),
         ),
-        // 解锁卡片停在状态栏右下方，右缘与状态栏胶囊右缘对齐；
-        // 只有卡片自身平移，背景层不参与。
+        // 解锁卡片贴在胶囊内侧，右缘与胶囊右缘对齐；只有卡片自身平移，
+        // 背景层不参与。
         // （Windows 桌面窗口已置于工作区内，无需 SafeArea。）
         //
         // 这里刻意不给卡片套 FadeTransition：卡片是玻璃容器，它的
@@ -157,12 +174,22 @@ class _UnlockOverlayState extends State<_UnlockOverlay> {
         // 卡片滑入时背景清晰、淡入结束后才突然变糊。卡片起点本来就在窗口
         // 右缘之外，不需要靠淡入来遮住出场。
         Align(
-          alignment: Alignment.topRight,
+          alignment: barOnTop ? Alignment.topRight : Alignment.bottomRight,
           child: Padding(
-            padding: const EdgeInsets.only(
-              top: StatusBarMetrics.bottom + unlockCardGap,
-              right: StatusBarMetrics.inset,
-            ),
+            padding: barOnTop
+                ? EdgeInsets.only(
+                    top: barRect.bottom + unlockCardGap,
+                    right: StatusBarMetrics.inset,
+                  )
+                : EdgeInsets.only(
+                    // 胶囊在底部时，卡片停在胶囊**上方** gap 处：
+                    // 卡片底边 = 胶囊顶边 - gap。
+                    bottom:
+                        MediaQuery.sizeOf(context).height -
+                            barRect.top +
+                            unlockCardGap,
+                    right: StatusBarMetrics.inset,
+                  ),
             child: AnimatedBuilder(
               animation: _progress,
               child: const UnlockPage(),
@@ -182,16 +209,19 @@ class _UnlockOverlayState extends State<_UnlockOverlay> {
 ///
 /// evenOdd 填充 + 「整窗矩形 − 胶囊圆角矩形」= 整窗挖空胶囊。
 class _StatusBarCutOutClipper extends CustomClipper<Path> {
-  const _StatusBarCutOutClipper();
+  const _StatusBarCutOutClipper({required this.barRect});
+
+  final Rect barRect;
 
   @override
   Path getClip(Size size) => Path()
     ..fillType = PathFillType.evenOdd
     ..addRect(Offset.zero & size)
-    ..addRRect(StatusBarMetrics.clarityRRect(size));
+    ..addRRect(StatusBarMetrics.clarityRRect(size, barRect: barRect));
 
   @override
-  bool shouldReclip(_StatusBarCutOutClipper oldClipper) => false;
+  bool shouldReclip(_StatusBarCutOutClipper oldClipper) =>
+      oldClipper.barRect != barRect;
 }
 
 /// 紧凑的解锁卡片内容。

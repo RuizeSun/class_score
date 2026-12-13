@@ -8,6 +8,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 
 import 'backup_service.dart';
 import 'heavy_compute.dart';
+import 'tray_service.dart';
 import 'trusted_roots.dart';
 
 /// 更新包 / 版本信息的来源站点。
@@ -71,6 +72,33 @@ class UpdateCheckResult {
 
   /// 这次结果来自哪个源（展示用，例如 “Gitee” / “GitHub”）。
   final String sourceLabel;
+}
+
+/// 上一次「安装更新」留给下一个进程的结论。
+///
+/// 更新脚本在旧进程退出之后才干活，成功/失败都没法再回到界面里；它把结论写在
+/// `data/update_result.txt`，这里读出来（读一次即删）供启动时展示。
+class UpdateResultNotice {
+  const UpdateResultNotice({
+    required this.status,
+    required this.reason,
+    required this.target,
+    required this.logPath,
+  });
+
+  /// `failed`（复制/校验阶段出错）或 `rolled_back`（新版起来后立刻退出）。
+  final String status;
+
+  /// 人话原因（已压成单行）。
+  final String reason;
+
+  /// 本次想装上的版本号（如 1.7.5+31）。
+  final String target;
+
+  /// 更新脚本日志的落地路径（%TEMP%\class_score_update_last.log）。
+  final String logPath;
+
+  bool get isFailure => status != 'ok';
 }
 
 /// 检查更新失败的原因（直接展示给用户）。
@@ -843,6 +871,15 @@ class UpdateService {
       Directory.systemTemp.path,
       'class_score_update_last.log',
     );
+    // 目标版本号交给脚本：复制完成后它会读新 exe 的 ProductVersion 校验，
+    // 拦住「文件看似复制成功、exe 其实还是旧的」这种静默失败。
+    var targetVersion = '';
+    try {
+      final info = await PackageInfo.fromPlatform();
+      targetVersion = info.buildNumber.isEmpty
+          ? info.version
+          : '${info.version}+${info.buildNumber}';
+    } catch (_) {}
     final helperProcess = await Process.start(
       'powershell.exe',
       [
@@ -863,6 +900,8 @@ class UpdateService {
         exeName,
         '-LogCopy',
         logCopyPath,
+        '-TargetVersion',
+        targetVersion,
         if (ownsTempDir) '-Cleanup',
       ],
       // 工作目录不能用 tempDirPath：进程 CWD 指向该目录时 Windows 拒绝删除它，
@@ -891,8 +930,15 @@ class UpdateService {
       }
       if (text.contains('BEGIN')) {
         onStage?.call('正在退出并替换文件，应用马上重新启动…');
-        // 脚本已经接管：退出，让它在后台替换文件并重启
-        exit(0);
+        // 脚本已经接管：退出，让它在后台替换文件并重启。
+        //
+        // 这里**不用 exit(0)**：exit 走的是 ExitProcess，它会替每个已加载的
+        // DLL 跑一遍 DllMain(PROCESS_DETACH)，multi_window 的子引擎析构实测
+        // 要 3~5 秒——这段时间窗口还在屏上但不处理消息，Windows 会直接标成
+        // 「未响应」，随后进程消失，用户看到的就是「未响应然后闪退」。
+        // 原生 quit_now 先摘托盘图标再 TerminateProcess（0.14s 级），
+        // 与托盘「退出程序」同一条已知安全的路径。
+        await _quitForUpdate();
       }
     }
     // 放弃时必须把脚本一起杀掉：它是一个独立进程，光抛异常会让它变成孤儿，
@@ -901,6 +947,59 @@ class UpdateService {
       helperProcess.kill();
     } catch (_) {}
     throw Exception('更新脚本未能启动，已取消本次更新（应用保持运行）');
+  }
+
+  /// 更新流程专用的退出：走原生「立即退出」，**不用** `exit(0)`。
+  ///
+  /// `exit(0)` 会触发 ExitProcess 的 DLL_PROCESS_DETACH：multi_window 插件的
+  /// 静态对象在 detach 时会去析构它托管的子引擎（实测 4.8 秒，见
+  /// `windows/runner/app_quit.cpp`），这段时间窗口还在屏上却不处理消息，
+  /// Windows 会标成「未响应」，随后进程消失——用户描述的就是「未响应然后闪退」。
+  ///
+  /// 数据库这边不需要额外收尾：动程序文件之前已经 `createPreUpdateBackup()`
+  /// 做过整库快照，SQLite 的提交本身也在 WAL 里落盘。原生通道缺席（测试环境 /
+  /// 非 Windows）时才退回 `exit(0)`，绝不能出现「点了更新却没退出」。
+  static Future<void> _quitForUpdate() async {
+    try {
+      await TrayService.quitNow().timeout(const Duration(seconds: 2));
+    } catch (_) {}
+    exit(0);
+  }
+
+  /// 读取并删除上一次更新留下的结果标记（`data/update_result.txt`）。
+  ///
+  /// 为什么需要它：更新脚本运行在**主进程退出之后**，失败时主进程早已不在，
+  /// 用户唯一能感知到的就是「重启还是旧版本」。脚本现在会把状态、原因、目标
+  /// 版本与日志路径写进这个文件；下次启动读出来给用户看，才算把失败的回路
+  /// 闭上（日志本身仍在 %TEMP%\class_score_update_last.log）。
+  static Future<UpdateResultNotice?> consumeUpdateResult() async {
+    try {
+      final file = File(
+        p.join(p.dirname(Platform.resolvedExecutable), 'data', 'update_result.txt'),
+      );
+      if (!await file.exists()) return null;
+      final text = await file.readAsString();
+      try {
+        await file.delete();
+      } catch (_) {}
+      final fields = <String, String>{};
+      for (final line in const LineSplitter().convert(text)) {
+        final index = line.indexOf('=');
+        if (index <= 0) continue;
+        fields[line.substring(0, index)] = line.substring(index + 1);
+      }
+      final status = fields['status']?.trim() ?? '';
+      if (status.isEmpty) return null;
+      return UpdateResultNotice(
+        status: status,
+        reason: fields['reason']?.trim() ?? '',
+        target: fields['target']?.trim() ?? '',
+        logPath: fields['log']?.trim() ?? '',
+      );
+    } catch (error) {
+      debugPrint('读取上次更新结果失败：' + error.toString());
+      return null;
+    }
   }
 
   /// 更新脚本：等待旧进程退出 -> 快照当前程序文件 -> 覆盖新文件 -> 启动并
@@ -926,6 +1025,7 @@ param(
     [string]$AppDir,
     [string]$ExeName,
     [string]$LogCopy,
+    [string]$TargetVersion = '',
     [switch]$Cleanup
 )
 $ErrorActionPreference = 'Stop'
@@ -938,6 +1038,25 @@ function Write-Log([string]$m) {
 function Copy-LogAway {
     if ([string]::IsNullOrEmpty($LogCopy)) { return }
     try { Copy-Item -LiteralPath $logPath -Destination $LogCopy -Force } catch {}
+}
+# The app reads this on its next start. It has to live under data because a rollback
+# only restores the files that existed in the snapshot: a file created afterwards
+# survives, so the user finally gets to see WHY the update failed instead of just
+# being handed the old version again.
+function Write-Result([string]$status, [string]$reason) {
+    try {
+        $rd = Join-Path $AppDir 'data'
+        if (-not (Test-Path -LiteralPath $rd)) { New-Item -ItemType Directory -Path $rd -Force | Out-Null }
+        $safe = ($reason -replace '[\r\n]+', ' ')
+        $lines = @(
+            ('time=' + (Get-Date).ToString('o')),
+            ('status=' + $status),
+            ('reason=' + $safe),
+            ('target=' + $TargetVersion),
+            ('log=' + $LogCopy)
+        )
+        Set-Content -LiteralPath (Join-Path $rd 'update_result.txt') -Value ($lines -join "`n") -Encoding UTF8
+    } catch { Write-Log ('RESULT_WRITE_FAILED ' + $_.Exception.Message) }
 }
 $script:snapshotDir = Join-Path $TempDir 'snapshot'
 function Restore-ProgramFiles {
@@ -957,7 +1076,7 @@ function Start-AppProcess {
         return $null
     }
 }
-Write-Log ('BEGIN oldpid=' + $OldPid + ' app=' + $AppDir + ' exe=' + $ExeName)
+Write-Log ('BEGIN oldpid=' + $OldPid + ' app=' + $AppDir + ' exe=' + $ExeName + ' target=' + $TargetVersion)
 try {
     if ($OldPid -gt 0) {
         Write-Log 'WAIT old process'
@@ -1003,30 +1122,79 @@ try {
     }
     Write-Log ('SNAPSHOT files=' + $programFiles.Count)
 
+    # Sizes of the payload we are about to install: after the copy we compare the
+    # installed files against these, so a "Copy-Item succeeded but the locked exe was
+    # skipped by antivirus" can never be mistaken for a successful update.
+    $exeSource = Join-Path $source $ExeName
+    if (-not (Test-Path -LiteralPath $exeSource)) { throw ('payload has no ' + $ExeName) }
+    $exeBytes = (Get-Item -LiteralPath $exeSource).Length
+    $soSource = Join-Path (Join-Path $source 'data') 'app.so'
+    $soBytes = 0
+    if (Test-Path -LiteralPath $soSource) { $soBytes = (Get-Item -LiteralPath $soSource).Length }
+
     # Retry: a freshly exited exe or a just-written file can be held by antivirus.
+    # 15 attempts with a growing backoff (about 18s total) instead of 6 x 700ms:
+    # on a low-spec classroom machine the scanner routinely holds the new exe
+    # longer than 4 seconds, and a premature give-up means rollback = old version.
     $copied = $false
-    for ($i = 0; $i -lt 6; $i++) {
+    for ($i = 0; $i -lt 15; $i++) {
         try {
             Copy-Item -Path (Join-Path $source '*') -Destination $AppDir -Recurse -Force -ErrorAction Stop
             $copied = $true; break
         } catch {
-            Write-Log ('COPY_RETRY attempt=' + ($i + 1) + ' ' + $_.Exception.Message)
-            Start-Sleep -Milliseconds 700
+            $wait = 400 * ($i + 1)
+            if ($wait -gt 2000) { $wait = 2000 }
+            Write-Log ('COPY_RETRY attempt=' + ($i + 1) + ' wait=' + $wait + ' ' + $_.Exception.Message)
+            Start-Sleep -Milliseconds $wait
         }
     }
-    if (-not $copied) { throw 'copy failed' }
+    if (-not $copied) { throw 'copy failed after 15 attempts' }
     Write-Log 'COPIED'
+
+    $destExe = Join-Path $AppDir $ExeName
+    $destSo = Join-Path (Join-Path $AppDir 'data') 'app.so'
+    $verified = $false
+    $detail = ''
+    for ($i = 0; $i -lt 10; $i++) {
+        $exeNow = 0
+        try { $exeNow = (Get-Item -LiteralPath $destExe).Length } catch {}
+        $soNow = 0
+        if ($soBytes -gt 0) { try { $soNow = (Get-Item -LiteralPath $destSo).Length } catch {} }
+        $detail = 'exe=' + $exeNow + '/' + $exeBytes + ' appso=' + $soNow + '/' + $soBytes
+        if ($exeNow -eq $exeBytes -and $soNow -eq $soBytes) { $verified = $true; break }
+        Write-Log ('COPY_VERIFY_RETRY attempt=' + ($i + 1) + ' ' + $detail)
+        Start-Sleep -Milliseconds 500
+    }
+    Write-Log ('VERIFY ' + $detail + ' ok=' + $verified)
+    if (-not $verified) { throw ('copy verification failed: ' + $detail) }
+
+    # Version check: the exe carries the pubspec version as ProductVersion. If it
+    # still says the old version, the copy silently did not take effect and starting
+    # the app would only show the old version again.
+    $installed = ''
+    try { $installed = [string](Get-Item -LiteralPath $destExe).VersionInfo.ProductVersion } catch {}
+    Write-Log ('VERSION target=' + $TargetVersion + ' installed=' + $installed)
+    $want = ($TargetVersion -split '\+')[0]
+    $got = ($installed -split '\+')[0]
+    if (-not [string]::IsNullOrEmpty($want) -and -not [string]::IsNullOrEmpty($got) -and $want -ne $got) {
+        throw ('installed version mismatch: want ' + $want + ' got ' + $got)
+    }
 
     $proc = Start-AppProcess
     $healthy = $false
+    $exitCode = 'n/a'
     if ($null -ne $proc) {
         $healthy = $true
-        try { $proc.WaitForExit(30000) | Out-Null; if ($proc.HasExited) { $healthy = $false } } catch {}
+        try {
+            $proc.WaitForExit(30000) | Out-Null
+            if ($proc.HasExited) { $healthy = $false; $exitCode = [string]$proc.ExitCode }
+        } catch {}
     }
-    Write-Log ('HEALTH ' + $healthy)
+    Write-Log ('HEALTH ' + $healthy + ' exit=' + $exitCode)
     if (-not $healthy) {
         if ($null -ne $proc) { try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {} }
         Restore-ProgramFiles
+        Write-Result 'rolled_back' ('new version exited right after start (exit=' + $exitCode + ')')
         Start-Sleep -Milliseconds 800
         Start-AppProcess | Out-Null
     } else {
@@ -1038,6 +1206,7 @@ try {
     # A failed copy must not leave the user with no app at all.
     try {
         Restore-ProgramFiles
+        Write-Result 'failed' ('update failed: ' + $_.Exception.Message)
         Start-AppProcess | Out-Null
     } catch { Write-Log ('RECOVERY_FAILED ' + $_.Exception.Message) }
     Copy-LogAway
@@ -1058,5 +1227,4 @@ if ($Cleanup) {
     }
     Write-Log ('CLEANUP_DONE exists=' + (Test-Path $TempDir))
 }
-''';
-}
+''';}

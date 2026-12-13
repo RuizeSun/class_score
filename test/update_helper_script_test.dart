@@ -105,6 +105,53 @@ void main() {
     );
   });
 
+  test('复制重试窗口必须撑过杀软扫描（≥12 次），不能 4 秒就放弃', () {
+    final script = _updaterScript();
+    final match = RegExp(r'for \(\$i = 0; \$i -lt (\d+); \$i\+\+\)')
+        .allMatches(script)
+        .map((m) => int.parse(m.group(1)!))
+        .toList();
+    expect(match, isNotEmpty);
+    expect(match.any((n) => n >= 12), isTrue,
+        reason: '复制重试次数太少：低配一体机上杀软常把新 exe 按住十几秒，'
+            '提前放弃会走回滚，用户看到的就是「更新完还是旧版本」');
+  });
+
+  test('复制后必须按字节校验落盘，并核对已安装 exe 的版本号', () {
+    final script = _updaterScript();
+    expect(script, contains('COPY_VERIFY_RETRY'),
+        reason: '必须校验复制结果，否则被跳过的旧 exe 会被当成成功');
+    expect(script, contains('ProductVersion'),
+        reason: '必须读已安装 exe 的 ProductVersion，确认真的是新版本');
+    expect(script, contains('installed version mismatch'));
+  });
+
+  test('失败结论必须落到 data/update_result.txt 供下次启动展示', () {
+    final script = _updaterScript();
+    expect(script, contains('update_result.txt'));
+    expect(script, contains(r"Join-Path $AppDir 'data'"),
+        reason: '结果文件必须写在 data/ 下：回滚只还原快照里已有的文件，'
+            '新写的文件才会留下来');
+    expect(script, contains("Write-Result 'rolled_back'"));
+    expect(script, contains("Write-Result 'failed'"));
+    expect(script, contains(r'[switch]$Cleanup'));
+  });
+
+  test('Dart 侧退出更新不能走 exit(0)，必须用原生 quit_now', () {
+    final source = File('lib/services/update_service.dart').readAsStringSync();
+    expect(source, contains('_quitForUpdate'));
+    expect(source, contains('TrayService.quitNow()'),
+        reason: 'exit(0) 会跑 DllMain(PROCESS_DETACH)，multi_window 子引擎析构 '
+            '实测 4.8 秒，窗口在这段时间是「未响应」的');
+    expect(source, contains("'-TargetVersion'"));
+  });
+
+  test('启动时要消费上次更新的失败结论', () {
+    final main = File('lib/main.dart').readAsStringSync();
+    expect(main, contains('consumeUpdateResult'));
+    expect(main, contains('showUpdateResultNotice'));
+  });
+
   test('Dart 侧要把日志复制路径交给脚本（临时目录会被清理）', () {
     final source = File('lib/services/update_service.dart').readAsStringSync();
     expect(source.contains("'-LogCopy'"), isTrue);

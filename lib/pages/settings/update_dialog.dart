@@ -24,6 +24,43 @@ Future<void> showUpdateAvailableDialog(
   );
 }
 
+/// 上一次「安装更新」没成功时的告知弹窗。
+///
+/// 更新脚本跑在**主进程退出之后**，失败时界面早已不在，用户唯一能观察到的就是
+/// 「重启还是旧版本」。脚本现在把状态 / 原因 / 目标版本 / 日志路径写进
+/// `data/update_result.txt`；这里原样呈现，让失败可理解、可追查，而不是静默回滚。
+Future<void> showUpdateResultNotice(
+  BuildContext context,
+  UpdateResultNotice notice,
+) {
+  final reason = notice.reason.isEmpty ? '未知原因' : notice.reason;
+  final lines = <String>[
+    if (notice.target.isNotEmpty) '目标版本：v${notice.target}',
+    '原因：$reason',
+    if (notice.logPath.isNotEmpty) '日志：${notice.logPath}',
+    '',
+    '应用已回滚到原版本，数据未受影响。',
+  ];
+  return GlassDialog.show<void>(
+    context: context,
+    title: '上次自动更新未完成',
+    content: SizedBox(
+      width: 460,
+      child: SelectableText(
+        lines.join('\n'),
+        style: const TextStyle(fontSize: 13),
+      ),
+    ),
+    actions: [
+      GlassDialogAction(
+        label: '知道了',
+        isPrimary: true,
+        onPressed: () => Navigator.of(context, rootNavigator: true).pop(),
+      ),
+    ],
+  );
+}
+
 enum _UpdatePhase { confirm, downloading, installing, error }
 
 class _UpdateDialog extends StatefulWidget {

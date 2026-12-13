@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:provider/provider.dart';
 import 'package:window_manager/window_manager.dart';
 import '../../models/window_close_action.dart';
@@ -14,12 +13,24 @@ import '../../services/tray_service.dart';
 import '../../services/window_service.dart';
 import '../score/score_input_page.dart';
 import '../analysis/statistics_page.dart';
+import 'bar_icon_action.dart';
+import 'home_bottom_bar.dart';
+import 'home_nav_rail.dart';
 import 'home_status_bar.dart';
 import 'sync_status_button.dart';
 import 'unlock_page.dart';
 import 'usb_key_page.dart';
 import '../settings/settings_hub_page.dart';
 import '../dashboard/dashboard_page.dart';
+
+/// 主界面导航布局：合并底部栏（导航 + 状态栏同一条胶囊）。
+///
+/// 两种形态都保留在代码里，便于对比后再定稿：
+/// * 关闭 —— 左侧竖向玻璃栏（收起只有图标、悬停展开），顶部保留状态栏；
+/// * 开启 —— 导航与状态栏合并成底部一条玻璃胶囊（HomeBottomBar）。
+///
+/// 定稿后应当删掉另一套，而不是长期留一个开关。
+const bool _useMergedBottomBar = true;
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
@@ -37,6 +48,9 @@ class _HomePageState extends State<HomePage>
 
   /// 「设置」Tab 的下标：状态栏的同步面板要跳到「多端同步」分项。
   static const int _settingsTabIndex = 3;
+
+  /// 导航/状态栏胶囊的 key：解锁浮层要用它的实测矩形来挖空与定位。
+  final GlobalKey _navBarKey = GlobalKey();
 
   int _currentIndex = 0;
 
@@ -205,9 +219,27 @@ class _HomePageState extends State<HomePage>
   }
 
   Future<void> _showUnlockPage() async {
-    await showUnlockOverlay(context);
+    // 把胶囊的实测矩形交给解锁浮层：模糊层要挖空它、卡片要贴着它挂。
+    // 合并底部栏方案里胶囊在底部，写死「顶部 40 高」的挖空会落空。
+    //
+    // **必须是胶囊本身的矩形，不是 HomeBottomBar 组件的矩形**：那个组件
+    // 在 Positioned(left:0, right:0) 里宽度撑满整窗，而它的胶囊被
+    // inset=16 内缩着。拿组件矩形去算，卡片会被判定为「贴着胶囊」而实际
+    // 直接压在胶囊上（实测卡片底边 759、胶囊顶边 760，重叠）。
+    final box = _navBarKey.currentContext?.findRenderObject();
+    Rect? barRect;
+    if (box is RenderBox && box.hasSize) {
+      final origin = box.localToGlobal(Offset.zero);
+      final rect = origin & box.size;
+      barRect = Rect.fromLTRB(
+        rect.left + HomeBottomBar.inset,
+        rect.bottom - HomeBottomBar.inset - HomeBottomBar.barHeight,
+        rect.right - HomeBottomBar.inset,
+        rect.bottom - HomeBottomBar.inset,
+      );
+    }
+    await showUnlockOverlay(context, barRect: barRect);
   }
-
   void _showUsbKeyPage() {
     Navigator.push(
       context,
@@ -237,24 +269,130 @@ class _HomePageState extends State<HomePage>
       });
     }
 
-    // 动态构建导航栏：未解锁时不显示设置tab
-    final selectedTabColor = Theme.of(context).colorScheme.primary;
-    final tabs = <GlassTab>[
-      const GlassTab(icon: Icon(Icons.dashboard), label: '主页'),
-      const GlassTab(icon: Icon(Icons.add_circle), label: '评分'),
-      const GlassTab(icon: Icon(Icons.bar_chart), label: '查询'),
+    // 动态构建导航栏：未解锁时不显示设置tab。
+    //
+    // 竖向放在左侧（理由见 HomeNavRail 类注释）：窗口固定 1280×800，
+    // 横向富余、竖向紧张；底部导航条既占掉 96px 高，又只在左边铺 480px 宽。
+    final navItems = <HomeNavItem>[
+      const HomeNavItem(
+        icon: Icons.space_dashboard_outlined,
+        selectedIcon: Icons.space_dashboard_rounded,
+        label: '主页',
+      ),
+      const HomeNavItem(
+        icon: Icons.add_circle_outline,
+        selectedIcon: Icons.add_circle_rounded,
+        label: '评分',
+      ),
+      const HomeNavItem(
+        icon: Icons.bar_chart_outlined,
+        selectedIcon: Icons.bar_chart_rounded,
+        label: '查询',
+      ),
       if (auth.isUnlocked)
-        const GlassTab(icon: Icon(Icons.settings), label: '设置'),
+        const HomeNavItem(
+          icon: Icons.settings_outlined,
+          selectedIcon: Icons.settings_rounded,
+          label: '设置',
+        ),
     ];
 
     // 确保 selectedIndex 在有效范围内
-    final effectiveIndex = _currentIndex >= tabs.length ? 0 : _currentIndex;
+    final effectiveIndex = _currentIndex >= navItems.length
+        ? 0
+        : _currentIndex;
+
+    if (_useMergedBottomBar) {
+      // 左侧状态图标：**只有锁状态**（纯指示，不可点）+ 同步。
+      //
+      // 锁状态只在这里出现一次：它是「当前是什么状态」的指示，右侧那枚是
+      // 「动作按钮」（解锁 / 上锁）。早先两边都画锁，用户指出「两边锁的图标
+      // 重复了」——所以左边这枚改成不可点的状态指示，点解锁请用右侧。
+      final leftActions = <Widget>[
+        BarStatusIcon(
+          icon: auth.isUnlocked ? Icons.lock_open_rounded : Icons.lock_rounded,
+          color: auth.isUnlocked
+              ? Colors.green.shade700
+              : Colors.red.shade600,
+          tooltip: auth.isUnlocked ? '已解锁' : '已锁定',
+        ),
+        if (syncConfigured)
+          const Padding(
+            padding: EdgeInsets.only(left: 2),
+            child: SyncStatusButton(size: BarIconAction.extent),
+          ),
+      ];
+
+      // 右侧操作图标：密钥 + 上锁。
+      //
+      // **锁状态只在左侧出现一次**（用户 2026-12-13 指出两边锁图标重复）：
+      // 左侧那枚是「当前状态」的指示（红=已锁/绿=已解锁），右侧这枚是
+      // 「动作」——已锁时是解锁、已解锁时是上锁。两边都叫「锁」看着像重复，
+      // 所以右侧在未解锁时用**钥匙孔**图标（同一个「打开」的语义，形状不同），
+      // 避免两枚锁并排。
+      final rightActions = <Widget>[
+        if (auth.isUnlocked)
+          BarIconAction(
+            icon: Icons.usb_rounded,
+            color: Colors.indigo,
+            tooltip: 'USB 密钥',
+            onTap: _showUsbKeyPage,
+          ),
+        BarIconAction(
+          icon: auth.isUnlocked
+              ? Icons.power_settings_new_rounded
+              : Icons.lock_open_rounded,
+          color: auth.isUnlocked ? Colors.orange : Colors.red.shade600,
+          tooltip: auth.isUnlocked ? '立即上锁' : '解锁',
+          onTap: auth.isUnlocked ? () => auth.lock() : _showUnlockPage,
+        ),
+      ];
+
+      return Scaffold(
+        body: Stack(
+          children: [
+            // 内容铺满整屏，底部栏**浮在它上面**。
+            //
+            // 这一步是「玻璃」成立的前提：早先底部栏是 Column 的一个子项，
+            // 它背后只有纯色页面——玻璃没有任何东西可折射，无论怎么调参数
+            // 都只是一块白板。原生浮动栏（iOS 的 tab bar、工具条）都是压在
+            // 滚动内容之上的，内容从它下面滑过才有那层通透感。
+            //
+            // 代价是内容底部会被栏盖住一截，所以给它补一个 railSpace 的
+            // 下内边距——滚动到底时最后一行内容刚好停在栏上方。
+            Positioned.fill(
+              child: Padding(
+                padding: const EdgeInsets.only(
+                  bottom: HomeBottomBar.railSpace,
+                ),
+                child: _buildPageContent(),
+              ),
+            ),
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: HomeBottomBar(
+                key: _navBarKey,
+                items: navItems,
+                selectedIndex: effectiveIndex,
+                onSelected: _switchTab,
+                quality: glassQuality,
+                leftActions: leftActions,
+                rightActions: rightActions,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
 
     return Scaffold(
       body: Column(
         children: [
           // Combined status bar — 胶囊样式
           HomeStatusBar(
+            key: _navBarKey,
             isUnlocked: auth.isUnlocked,
             currentCourseName: currentCourse,
             onUnlock: _showUnlockPage,
@@ -263,91 +401,37 @@ class _HomePageState extends State<HomePage>
             // 未配置对象存储时状态栏不出现同步图标。
             showSyncButton: syncConfigured,
           ),
-          // Page content with PageView
-          Expanded(child: _buildPageContent()),
-        ],
-      ),
-      bottomNavigationBar: SizedBox(
-        height: 96,
-        child: Align(
-          alignment: Alignment.centerLeft,
-          child: Padding(
-            padding: const EdgeInsets.only(left: 16),
-            child: SizedBox(
-              width: tabs.length * 120.0,
-              child: GlassTabBar.bottom(
-                tabs: tabs,
-                selectedIndex: effectiveIndex,
-                onTabSelected: _switchTab,
-                quality: glassQuality,
-                backgroundQuality: glassQuality,
-                horizontalPadding: 16,
-                verticalPadding: 12,
-                barHeight: 64,
-                tabPadding: const EdgeInsets.symmetric(horizontal: 8),
-                // 指示块（选中 Tab 下那颗白胶囊）按下 / 拖动时向外鼓起的幅度。
-                //
-                // 这个值调过两次，别再来回摆：
-                // - 4/4（原始）：指示块只比轨道圆角多鼓 4pt，肉眼看不出浮起；
-                // - 14/11（上一版）：**过了**——用户反馈「浮动幅度又太大了」，
-                //   指示块像一个白盘子呼在轨道上，压住了相邻 Tab 的图标。
-                // 现在取 8/5：垂直多盖 8pt（相对 64 高的轨道约 +12%），
-                // 已经明显浮出轮廓，又不会盖到上一行/相邻图标。
-                // 上限仍是 16（轨道 64 + 上下 padding 12 的整条 bar 居中放在
-                // 96 高的 bottomNavigationBar 里：(96-88)/2 + 12 = 16）。
-                indicatorExpansion: const EdgeInsets.symmetric(
-                  horizontal: 5,
-                  vertical: 8,
-                ),
-                // 底部导航条压在纯色页面上：这里的背景模糊（blur）与片元
-                // 着色器（thickness / 色散 / 边缘高光）在纯色底上画不出可辨
-                // 差异，但它是全应用最贵的一个玻璃面——每条 Tab 切换都要重画
-                // 轨道 + 指示块两层，且每层各推一次全窗口 BackdropFilter。
-                // 保留玻璃的透明底色与高光，只把 blur 归零。
-                settings: LiquidGlassSettings(
-                  glassColor: Colors.grey.shade400.withValues(alpha: 0.20),
-                  thickness: 22,
-                  blur: 0,
-                  chromaticAberration: 0.05,
-                  rimShade: 0.6,
-                  rimLight: 1.0,
-                  glowIntensity: 0.8,
-                ),
-                indicatorColor: Colors.white.withValues(alpha: 0.10),
-                // 指示块（选中 Tab 下的那颗白色胶囊）同理：它每秒都跟着
-                // 弹簧动画移动，模糊层一开，移动期间每帧都要重新采样整窗背景。
-                indicatorSettings: LiquidGlassSettings(
-                  glassColor: Colors.white.withValues(alpha: 0.12),
-                  thickness: 12,
-                  blur: 0,
-                  chromaticAberration: 0.08,
-                  rimShade: 0.7,
-                  edgeAbsorption: 0.3,
-                  bodyShade: 0.1,
-                  rimLight: 0.8,
-                  glowIntensity: 0.3,
-                  shadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: 0.12),
-                      blurRadius: 6,
-                      spreadRadius: 0,
+          // 左侧竖向导航 + 右侧内容（PageView 保留切换动画）。
+          //
+          // 用 Stack 而不是 Row：侧栏收起时只为内容让出固定 76pt，展开后的
+          // 面板更宽，是**浮在内容之上**的（见 HomeNavRail 类注释）。Row 会把
+          // 展开的宽度算进布局，页面跟着横移——那正是参考实现刻意避免的观感。
+          Expanded(
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  child: Padding(
+                    padding: const EdgeInsets.only(
+                      left: HomeNavRail.railSpace,
                     ),
-                  ],
+                    child: _buildPageContent(),
+                  ),
                 ),
-                indicatorBorderRadius: 9999,
-                glowOpacity: 0,
-                magnification: 1.0,
-                maskingQuality: glassQuality == GlassQuality.minimal
-                    ? MaskingQuality.off
-                    : MaskingQuality.high,
-                selectedIconColor: selectedTabColor,
-                selectedLabelColor: selectedTabColor,
-                unselectedIconColor: Colors.black87,
-                unselectedLabelColor: Colors.black87,
-              ),
+                Positioned(
+                  left: 0,
+                  top: 0,
+                  bottom: 0,
+                  child: HomeNavRail(
+                    items: navItems,
+                    selectedIndex: effectiveIndex,
+                    onSelected: _switchTab,
+                    quality: glassQuality,
+                  ),
+                ),
+              ],
             ),
           ),
-        ),
+        ],
       ),
     );
   }

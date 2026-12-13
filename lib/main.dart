@@ -164,13 +164,19 @@ TooltipThemeData _glassTooltipTheme(ColorScheme scheme) {
         color: isDark ? const Color(0x1FFFFFFF) : const Color(0x14000000),
       ),
       boxShadow: const [
-        BoxShadow(color: Color(0x1A000000), blurRadius: 12, offset: Offset(0, 4)),
+        BoxShadow(
+          color: Color(0x1A000000),
+          blurRadius: 12,
+          offset: Offset(0, 4),
+        ),
       ],
     ),
     textStyle: TextStyle(
       fontSize: 12,
       fontWeight: FontWeight.w500,
-      color: isDark ? const Color(0xF2FFFFFF) : scheme.onSurface.withValues(alpha: 0.85),
+      color: isDark
+          ? const Color(0xF2FFFFFF)
+          : scheme.onSurface.withValues(alpha: 0.85),
     ),
     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
   );
@@ -309,6 +315,10 @@ class _AppEntryState extends State<AppEntry> with WindowListener {
 
     // 数据齐了就立刻离开加载页：其余同步接线等淡入动画跑完再做。
     setState(() => _dataReady = true);
+    // 上一次自动更新若失败（更新脚本已回滚旧版），必须把原因交给用户：
+    // 脚本是在主进程退出之后跑的，失败时界面早已不在，只剩下「重启还是旧版」
+    // 这一个可观察结果。失败原因与日志路径由脚本写在 data/update_result.txt。
+    unawaited(_reportLastUpdateResult());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       unawaited(
         _finishStartupAfterTransition(
@@ -318,6 +328,18 @@ class _AppEntryState extends State<AppEntry> with WindowListener {
         ),
       );
     });
+  }
+
+  /// 呈现上一次自动更新的失败结论（读取并删除 data/update_result.txt）。
+  ///
+  /// 只有失败才会弹：成功时脚本不写这个文件，更新是否生效由新进程自己体现。
+  Future<void> _reportLastUpdateResult() async {
+    final notice = await UpdateService.consumeUpdateResult();
+    if (notice == null || !notice.isFailure) return;
+    // 等主页淡入结束再弹，避免和转场动画抢帧（低配一体机上的既有口径）。
+    await Future<void>.delayed(const Duration(milliseconds: 900));
+    if (!mounted) return;
+    await showUpdateResultNotice(context, notice);
   }
 
   /// 错误页上的「重试」：把状态复位后再跑一次同一条启动流程。
