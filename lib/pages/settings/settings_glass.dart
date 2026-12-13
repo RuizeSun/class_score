@@ -260,7 +260,22 @@ Future<bool> confirmSettings(
 /// 设置页有大量这种行（更新源顺序、自动回锁间隔、桌面条位置、调休……），它们
 /// 以前统一是 `ListTile + showDialog(SimpleDialog)`。这里收成一个入口，保证
 /// 全部走 [GlassMenu]：从触发器变形展开、玻璃面板、柔和外沿投影。
-class SettingsChoiceRow<T> extends StatelessWidget {
+///
+/// **变形源必须是行尾的一个零尺寸锚点，不能是整行。**
+///
+/// [GlassMenu] 的液态变形是把「触发器这一块 blob」本身收缩/展开成面板的：
+/// 行一旦当触发器，开菜单时整行会先缩成一小块再让面板长出来（用户原话：
+/// 「为什么选择的动画会收缩整个设置项」）。所以这里把 [GlassMenu] 藏在行尾
+/// 的 0×0 锚点上，由行自己的 onTap 通过 [GlassMenuController] 打开：
+/// - 行本身完全不参与变形（不淡出、不缩放），标题始终留在原地；
+/// - 配合 [GlassMenu.morphFromZero]，面板从行尾那个点「花开」式展开，
+///   右边缘贴着行尾、向左下生长，读起来就是「挂在行上的下拉框」。
+///
+/// 也因此不能把这一行包进 `Stack` 之类的容器：`GlassGroupedSection` 靠
+/// `children[i] is GlassListTile` 推断分隔线缩进，包一层就会退化成 16，分隔线
+/// 横穿到图标下面。锚点放在 trailing 的 [Row] 里是为了让那一行仍然是直接的
+/// [GlassListTile]。
+class SettingsChoiceRow<T> extends StatefulWidget {
   const SettingsChoiceRow({
     super.key,
     required this.icon,
@@ -287,41 +302,101 @@ class SettingsChoiceRow<T> extends StatelessWidget {
   final bool enabled;
 
   @override
+  State<SettingsChoiceRow<T>> createState() => _SettingsChoiceRowState<T>();
+}
+
+class _SettingsChoiceRowState<T> extends State<SettingsChoiceRow<T>> {
+  /// 由行自己的 onTap 驱动；行尾锚点本身没有可点的面积。
+  final GlassMenuController _menu = GlassMenuController();
+
+  /// 量行高用：锚点要落在行的**下边缘**，而 trailing 里的控件被行垂直居中，
+  /// 所以还要往下补「行高 / 2」。
+  final GlobalKey _tileKey = GlobalKey();
+
+  /// 锚点从行中心下移到行下边缘的距离（= 行高 / 2）。
+  double _anchorDrop = 0;
+
+  /// 行高首帧之后才知道，量到就补一次重绘；行高变了（副标题出现/消失、字体
+  /// 档位切换）也跟着更新。`Transform.translate` 只影响绘制位置、不参与布局，
+  /// 所以这次 setState 不会反过来改变行高，不会来回抖；而菜单只在用户点击时
+  /// 打开，那时修正值早已就位，看不到跳变。
+  void _measureAnchorDrop() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final box = _tileKey.currentContext?.findRenderObject() as RenderBox?;
+      if (box == null || !box.hasSize) return;
+      final drop = box.size.height / 2;
+      if ((drop - _anchorDrop).abs() > 0.5) {
+        setState(() => _anchorDrop = drop);
+      }
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    _measureAnchorDrop();
+    return GlassListTile(
+      key: _tileKey,
+      leading: Icon(widget.icon),
+      title: Text(widget.title),
+      subtitle: widget.subtitle == null ? null : Text(widget.subtitle!),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            widget.labelOf(widget.value),
+            style: TextStyle(fontSize: 14, color: scheme.primary),
+          ),
+          const SizedBox(width: 4),
+          GlassListTile.chevron,
+          // 0×0 的变形源：不占宽度、不挡点击，只提供「从哪个点展开」；
+          // 下移到行的下边缘，让面板贴着行底展开而不是从行中心冒出来。
+          Transform.translate(
+            offset: Offset(0, _anchorDrop),
+            child: _buildAnchoredMenu(),
+          ),
+        ],
+      ),
+      onTap: widget.enabled ? _toggleMenu : null,
+    );
+  }
+
+  /// 点行开菜单、再点一次收起（[GlassMenuController.open] 只负责打开，
+  /// 不会像触发器那样自动 toggle）。
+  void _toggleMenu() {
+    if (_menu.isOpen) {
+      _menu.close();
+    } else {
+      _menu.open();
+    }
+  }
+
+  Widget _buildAnchoredMenu() {
     return GlassMenu(
-      menuWidth: menuWidth,
-      menuHeight: menuHeight,
+      controller: _menu,
+      menuWidth: widget.menuWidth,
+      menuHeight: widget.menuHeight,
       autoAdjustToScreen: true,
+      // 面板从锚点这个「点」长出来，而不是从一块和行一样大的 blob 变形过来。
+      morphFromZero: true,
+      // 对齐交给自动判定：锚点在行的右端，于是面板右边缘贴着行尾、向下展开
+      // （像挂在行上的下拉框，不盖住左边的标题）；靠近窗口底部、下方放不下时
+      // 自动翻到行的上方。
+      menuPadding: const EdgeInsets.all(12),
       settings: overlayGlassSettings,
       // Windows Impeller 下 GlassMenu/GlassPopover 默认走 BlendGroup，浮层内容
       // 会整体不绘制（只剩一块空玻璃）；platformViewBackdrop 让它们退回
       // BackdropFilter 路径，才能正常显示。
       platformViewBackdrop: true,
-      triggerBuilder: (context, toggle) => GlassListTile(
-        leading: Icon(icon),
-        title: Text(title),
-        subtitle: subtitle == null ? null : Text(subtitle!),
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              labelOf(value),
-              style: TextStyle(fontSize: 14, color: scheme.primary),
-            ),
-            const SizedBox(width: 4),
-            GlassListTile.chevron,
-          ],
-        ),
-        onTap: enabled ? toggle : null,
-      ),
+      triggerBuilder: (context, toggle) => const SizedBox.shrink(),
       items: [
-        for (final option in options)
+        for (final option in widget.options)
           GlassMenuItem(
-            title: labelOf(option),
-            isSelected: option == value,
+            title: widget.labelOf(option),
+            isSelected: option == widget.value,
             semanticsChecked: true,
-            onTap: () => onChanged(option),
+            onTap: () => widget.onChanged(option),
           ),
       ],
     );
