@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
+    show GlassToastType;
 import 'package:provider/provider.dart';
 import '../models/student.dart';
 import '../models/group.dart';
@@ -7,6 +9,7 @@ import '../services/backup_service.dart';
 import '../services/import_service.dart';
 import '../providers/group_provider.dart';
 import '../widgets/glass_buttons.dart';
+import '../widgets/app_message.dart';
 import '../widgets/glass_controls.dart';
 import '../widgets/loading_state.dart';
 import '../widgets/student_name_text.dart';
@@ -368,13 +371,9 @@ class StudentProvider extends ChangeNotifier {
 
                 // 显示成功消息
                 if (context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        '已成功将 ${students.length} 名学生移动到"$groupName"',
-                      ),
-                      backgroundColor: Colors.green,
-                    ),
+                  showAppToast(
+                    context,
+                    message: '已成功将 ${students.length} 名学生移动到"$groupName"',
                   );
                 }
               },
@@ -404,11 +403,10 @@ class StudentProvider extends ChangeNotifier {
 
     if (students.isEmpty) {
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('文件中未找到有效数据'),
-            backgroundColor: Colors.orange,
-          ),
+        showAppToast(
+          context,
+          message: '文件中未找到有效数据',
+          type: GlassToastType.warning,
         );
       }
       return;
@@ -511,37 +509,31 @@ class StudentProvider extends ChangeNotifier {
 
       // 显示结果
       String message;
-      Color backgroundColor;
+      GlassToastType type;
       if (importedCount == -1) {
         // 覆盖模式
         if (count == students.length) {
           message = '覆盖导入成功：已清空旧数据并导入全部 $count 条学生数据';
-          backgroundColor = Colors.green;
+          type = GlassToastType.success;
         } else {
           message = '覆盖导入完成：成功 $count 条';
-          backgroundColor = Colors.orange;
+          type = GlassToastType.warning;
         }
       } else {
         // 追加模式
         if (count == students.length) {
           message = '导入成功：全部 $count 条学生数据已导入';
-          backgroundColor = Colors.green;
+          type = GlassToastType.success;
         } else if (count > 0) {
           message = '导入完成：成功 $count 条，跳过 ${students.length - count} 条（可能是重复学号）';
-          backgroundColor = Colors.orange;
+          type = GlassToastType.warning;
         } else {
           message = '导入失败：所有记录都被跳过（可能是学号重复）';
-          backgroundColor = Colors.red;
+          type = GlassToastType.error;
         }
       }
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(message),
-          backgroundColor: backgroundColor,
-          duration: const Duration(seconds: 3),
-        ),
-      );
+      showAppToast(context, message: message, type: type);
     }
   }
 }

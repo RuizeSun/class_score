@@ -359,7 +359,7 @@ class _UnlockPageState extends State<UnlockPage> {
                       iconSize: 20,
                       onPressed: _close,
                       foregroundColor: Colors.black54,
-                      icon: const Icon(Icons.close, size: 20),
+                      icon: const GlassCloseIcon(size: 20),
                     ),
                   ],
                 ),
@@ -378,17 +378,31 @@ class _UnlockPageState extends State<UnlockPage> {
                     onConfirm: _attemptUnlock,
                     glassKeys: true,
                   ),
-                if (auth.errorMessage != null) ...[
-                  const SizedBox(height: 12),
-                  Text(
-                    auth.errorMessage!,
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(
-                      color: Colors.redAccent,
-                      fontSize: 13,
-                    ),
-                  ),
-                ],
+                // 错误提示占一个固定高度的槽位，空着也要占位。
+                //
+                // 卡片在底部胶囊栏上方时是底锚定（Alignment.bottomRight）：
+                // 如果错误文案按需插入，出现时卡片向上长、下一次按键清错时
+                // 又向下缩，整个键盘会跟着上下跳 31px（2026-12-14 实测），
+                // 表现得就像按键动画在抖动。高度恒定后，错误只换文字不动版。
+                const SizedBox(height: 12),
+                SizedBox(
+                  height: 18,
+                  child: auth.errorMessage == null
+                      ? null
+                      : Center(
+                          child: Text(
+                            auth.errorMessage!,
+                            textAlign: TextAlign.center,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.redAccent,
+                              fontSize: 13,
+                              height: 1.2,
+                            ),
+                          ),
+                        ),
+                ),
                 if (useLongPin) ...[
                   const SizedBox(height: 8),
                   Text(

@@ -5,7 +5,8 @@ import '../database/database_helper.dart';
 import 'heavy_compute.dart';
 import 'sync/sync_service.dart';
 import 'package:path/path.dart' as p;
-import 'package:sqflite_common_ffi/sqflite_ffi.dart' show Database, OpenDatabaseOptions, databaseFactoryFfi;
+import 'package:sqflite_common_ffi/sqflite_ffi.dart'
+    show Database, DatabaseExecutor, OpenDatabaseOptions, databaseFactoryFfi;
 
 /// 备份节流器：决定「这次要不要真的复制一份库」。
 ///
@@ -234,7 +235,11 @@ class BackupService {
   Future<List<FileSystemEntity>> listBackups() async {
     await ensureBackupDir();
     final dir = Directory(backupDir);
-    final files = await dir.list().toList();
+    // 只列出真正的自动备份（backup_*.db）：同目录下的「曾舍弃的数据库」
+    // （discarded-*.db）是用户显式保留的永久存档，不能混进普通备份列表。
+    final files = (await dir.list().toList())
+        .where((entity) => entity is File && _isRegularBackup(entity.path))
+        .toList();
     // 逐个 await 取修改时间，再排序。
     //
     // 旧实现在 sort 比较器里调 statSync()：一次排序会触发 O(n log n) 次同步
@@ -393,7 +398,11 @@ class BackupService {
     final dir = Directory(backupDir);
     final files = await dir.list().toList();
     for (final file in files) {
-      await file.delete();
+      // 只清普通自动备份；discarded-*.db 是用户「舍弃数据」时承诺永久保留的
+      // 存档，导出目录里的其它用户文件也不该被顺手删掉。
+      if (file is File && _isRegularBackup(file.path)) {
+        await file.delete();
+      }
     }
   }
 
@@ -409,7 +418,12 @@ class BackupService {
     final dir = Directory(backupDir);
     if (!await dir.exists()) return;
 
-    final files = await dir.list().toList();
+    // 只有 backup_*.db 参与 50 份滚动上限；discarded-* 永久存档与用户导出
+    // 的 scores_*.csv 不在此列（旧实现按目录内所有文件排序删除，会把它们
+    // 连同刚导出的表格一起清掉）。
+    final files = (await dir.list().toList())
+        .where((entity) => entity is File && _isRegularBackup(entity.path))
+        .toList();
     // 同 listBackups：不在排序比较器里做同步 stat。
     final modified = <FileSystemEntity, DateTime>{};
     for (final file in files) {
@@ -423,17 +437,74 @@ class BackupService {
     }
   }
 
+  static bool _isRegularBackup(String path) {
+    final name = p.basename(path);
+    return name.startsWith('backup_') && name.toLowerCase().endsWith('.db');
+  }
+
+  // ---- 导出 / 导入（整库 .db）----
+
+  /// 把整库导出成一份独立的 `.db` 文件（用户选择的路径，允许覆盖）。
+  ///
+  /// 用 `VACUUM INTO` 写临时文件（一致性快照，不关库、不阻塞查询），成功后再
+  /// 替换目标文件，绝不留下半成品。失败会抛异常——调用方必须能把错误报出来，
+  /// 不能像旧实现那样把 `null` 当成功路径显示。
+  Future<String> exportDatabaseToFile(String targetPath) async {
+    final tmp = '$targetPath.exporting-${DateTime.now().microsecondsSinceEpoch}';
+    try {
+      final db = await DatabaseHelper.instance.database;
+      await _deleteIfExists(tmp);
+      await db.execute('VACUUM INTO ?', [tmp]);
+      final target = File(targetPath);
+      await target.parent.create(recursive: true);
+      if (await target.exists()) await target.delete();
+      await File(tmp).rename(targetPath);
+      return targetPath;
+    } finally {
+      await _deleteIfExists(tmp);
+    }
+  }
+
+  /// 读取全部评分记录原始行（导出表格用，不走整库 JSON 编解码）。
+  Future<List<Map<String, Object?>>> allScoreRecords() async {
+    final db = await DatabaseHelper.instance.database;
+    final rows = await db.query('score_records', orderBy: 'create_time, id');
+    return [for (final row in rows) Map<String, Object?>.from(row)];
+  }
+
+  /// 把全部评分记录写成 CSV 文件（UTF-8 BOM + RFC4180 转义）。
+  ///
+  /// 返回 false 表示没有任何记录（不写只有表头的空文件）。
+  ///
+  /// * BOM：Windows 版 Excel 对无 BOM 的 UTF-8 CSV 按 ANSI 解码，中文会乱码；
+  /// * 转义：变动原因里可能含逗号 / 引号 / 换行（见 HeavyCompute.buildScoresCsv）。
+  Future<bool> exportScoresCsv(String targetPath) async {
+    final rows = await allScoreRecords();
+    final csv = await HeavyCompute.buildScoresCsv(rows);
+    if (csv.isEmpty) return false;
+    await File(targetPath).writeAsString('\uFEFF$csv', flush: true);
+    return true;
+  }
+
   // ---- JSON Export/Import ----
-  /// 导出整库为 JSON。
+  /// 导出整库业务表为 JSON（旧版兼容格式）。
   ///
   /// 表数据从数据库读出来后，缩进美化编码放到后台 isolate：几万条记录的库
   /// 光 `JsonEncoder.withIndent` 就能吃掉上百毫秒的主 isolate 时间。
+  ///
+  /// 包含全部 8 张业务表（含预设评分项、回收站与修改历史）：旧实现只导出 5 张，
+  /// 导入后 score_records.score_item_id 指向不存在的评分项，回收站/历史也丢了。
   Future<String> exportToJson() async {
     final db = await DatabaseHelper.instance.database;
     final data = <String, Object?>{
+      'format': 'class_score.data-json',
+      'version': 1,
       'groups': await db.query('groups'),
       'students': await db.query('students'),
+      'score_items': await db.query('score_items'),
       'score_records': await db.query('score_records'),
+      'score_record_logs': await db.query('score_record_logs'),
+      'score_record_archives': await db.query('score_record_archives'),
       'course_schedule': await db.query('course_schedule'),
       'schedule_adjustment': await db.query('schedule_adjustment'),
       'export_time': DateTime.now().toIso8601String(),
@@ -441,41 +512,73 @@ class BackupService {
     return HeavyCompute.encodeJsonPretty(data);
   }
 
-  /// 导入 JSON 快照。
+  /// 导入 JSON 快照（整库业务数据覆盖式导入，不动 app_settings / usb_keys）。
   ///
-  /// 整段导入放在**一个事务**里：以前是先逐表 delete 再逐行 insert，中途任何
-  /// 一行数据不合法（缺字段、外键对不上）都会停在「已经清空、还没导完」的
-  /// 状态，用户看到的就是数据全没了。现在要么全部生效，要么原样保留。
+  /// 整段导入放在**一个事务**里：要么全部生效，要么原样保留。
+  ///
+  /// 相对旧实现修掉的三处数据错误：
+  /// 1. **不再丢弃 id**。旧实现 `map.remove('id')` 让数据库重新自增编号，
+  ///    而 score_records.target_id / students.group_id / score_item_id 仍然
+  ///    指着旧行号——导入完成后所有评分记录都挂到了不存在的学生身上。
+  /// 2. **导入前先校验结构**：JSON 不是对象、某张表不是对象数组时直接返回
+  ///    false，一个字段都不删；旧实现遇到 `{}` 也会清空 5 张表并报成功。
+  /// 3. **备份失败就中止**：拿不到快照时不做任何删除。
+  ///
+  /// 注意：调用方应先关闭多端同步（整库替换后旧的同步身份已作废）。
   Future<bool> importFromJson(String jsonStr) async {
     try {
       // 整库 JSON 的解码同样搬到后台 isolate。
-      final data = await HeavyCompute.decodeJson(jsonStr) as Map<String, dynamic>;
-      final db = await DatabaseHelper.instance.database;
+      final decoded = await HeavyCompute.decodeJson(jsonStr);
+      if (decoded is! Map) return false;
+      final data = Map<String, dynamic>.from(decoded);
 
-      // Backup first
-      await createBackup(force: true);
-
-      // 导入顺序按外键依赖：组 → 学生 → 记录；其余表互不相关。
+      // 写入顺序按外键依赖：组 → 学生 → 评分项 → 记录 → 历史/回收站。
       const tables = <String>[
         'groups',
         'students',
+        'score_items',
         'score_records',
+        'score_record_logs',
+        'score_record_archives',
         'course_schedule',
         'schedule_adjustment',
       ];
+      // 至少要包含一张可识别的业务表，不能拿一份毫不相干的 JSON 把库清空。
+      if (!tables.any(data.containsKey)) return false;
+
+      final rowsByTable = <String, List<Map<String, dynamic>>>{};
+      for (final table in tables) {
+        final raw = data[table];
+        if (raw == null) {
+          rowsByTable[table] = const [];
+          continue;
+        }
+        if (raw is! List) return false;
+        final rows = <Map<String, dynamic>>[];
+        for (final row in raw) {
+          if (row is! Map) return false;
+          rows.add(Map<String, dynamic>.from(row));
+        }
+        rowsByTable[table] = rows;
+      }
+
+      final backup = await createBackup(force: true);
+      if (backup == null) return false;
+
+      final db = await DatabaseHelper.instance.database;
       await db.transaction((txn) async {
         // 先清空（顺序与外键相反），再按依赖顺序写回。
         for (final table in tables.reversed) {
           await txn.delete(table);
         }
+        // 整库业务数据被替换：旧的行号↔uid 身份映射、待发布日志与冲突留痕
+        // 都已作废，不清掉的话新行会顶着旧身份被同步到对端。
+        await txn.delete('sync_entity_index');
+        await txn.delete('sync_change_log');
+        await txn.delete('sync_conflict');
         for (final table in tables) {
-          final rows = data[table];
-          if (rows is! List) continue;
-          for (final row in rows) {
-            if (row is! Map) continue;
-            final map = Map<String, dynamic>.from(row);
-            map.remove('id'); // Let DB auto-assign
-            await txn.insert(table, map);
+          for (final row in rowsByTable[table]!) {
+            await txn.insert(table, row);
           }
         }
       });
@@ -483,35 +586,138 @@ class BackupService {
       await DatabaseHelper.instance.reloadAll();
       return true;
     } catch (e) {
+      debugPrint('导入 JSON 失败（原数据保持不变）：$e');
       return false;
     }
   }
 
   // ---- Reset Operations ----
+
+  /// 破坏性操作前的强制快照：必须真的拿到一份备份才允许继续。
+  ///
+  /// 旧实现只 `await createBackup(force: true)` 而丢弃返回值——备份失败
+  /// （磁盘满 / 被占用）时照样继续删数据，安全网形同虚设。
+  Future<String> _requireBackupBeforeDestructive(String action) async {
+    final path = await createBackup(force: true);
+    if (path == null) {
+      throw StateError('无法创建备份，已取消$action（未改动任何数据）');
+    }
+    return path;
+  }
+
+  /// 清空业务表 + 释放同步身份（业务行都已删除，旧 uid 映射不能再复用）。
+  ///
+  /// 若同步开着，DELETE 触发器会先为每行记下删除事件并清掉身份；这里的
+  /// `DELETE FROM sync_entity_index` 只是幂等兜底（同步关闭时触发器不跑，
+  /// 旧身份会残留并被之后新插入的同号行错误继承）。
+  Future<void> _clearBusinessTables(
+    DatabaseExecutor tx,
+    List<String> tables, {
+    bool clearSyncState = false,
+  }) async {
+    for (final table in tables) {
+      await tx.delete(table);
+    }
+    for (final table in tables) {
+      await tx.delete(
+        'sync_entity_index',
+        where: 'table_name = ?',
+        whereArgs: [table],
+      );
+    }
+    if (clearSyncState) {
+      await tx.delete('sync_entity_index');
+      await tx.delete('sync_change_log');
+      await tx.delete('sync_conflict');
+      await tx.update(
+        'sync_meta',
+        {'v': '0'},
+        where: 'k = ?',
+        whereArgs: ['enabled'],
+      );
+    }
+  }
+
+  /// 清除全部评分记录：记录、回收站、修改历史一起清（否则清完还能从回收站
+  /// 恢复出记录，修改历史也成了指向不存在记录的孤儿行）。
   Future<void> resetScoreRecords() async {
-    await createBackup(force: true);
+    await _requireBackupBeforeDestructive('清除评分记录');
     final db = await DatabaseHelper.instance.database;
-    await db.delete('score_records');
+    await db.transaction((txn) async {
+      await _clearBusinessTables(txn, const [
+        'score_record_logs',
+        'score_record_archives',
+        'score_records',
+      ]);
+    });
     await DatabaseHelper.instance.reloadAll();
   }
 
   Future<void> resetGroups() async {
-    await createBackup(force: true);
+    await _requireBackupBeforeDestructive('重置分组');
     final db = await DatabaseHelper.instance.database;
-    await db.delete('score_records');
-    await db.delete('students');
-    await db.delete('groups');
+    await db.transaction((txn) async {
+      await _clearBusinessTables(txn, const [
+        'score_record_logs',
+        'score_record_archives',
+        'score_records',
+        'students',
+        'groups',
+      ]);
+    });
     await DatabaseHelper.instance.reloadAll();
   }
 
+  /// 重置数据库：清空全部班级业务数据（分组、学生、预设评分项、评分记录及
+  /// 回收站/历史、课程表与调休），**保留**设置与解锁凭据（PIN、主题、计分规则、
+  /// 同步配置、USB 密钥）。
+  ///
+  /// 同步开着时删除会被变更捕获记录下来并传播到云端——这是「重置」的应有
+  /// 语义；调用方必须在确认文案里提醒用户这一点。
   Future<void> resetAll() async {
-    await createBackup(force: true);
+    await _requireBackupBeforeDestructive('重置数据库');
     final db = await DatabaseHelper.instance.database;
-    await db.delete('score_records');
-    await db.delete('students');
-    await db.delete('groups');
-    await db.delete('course_schedule');
-    await db.delete('schedule_adjustment');
+    await db.transaction((txn) async {
+      await _clearBusinessTables(txn, const [
+        'score_record_logs',
+        'score_record_archives',
+        'score_records',
+        'students',
+        'groups',
+        'score_items',
+        'course_schedule',
+        'schedule_adjustment',
+      ]);
+    });
+    await DatabaseHelper.instance.reloadAll();
+  }
+
+  /// 重置全部设置（恢复出厂）：清空全部业务数据 + 全部设置 + 已登记的 USB
+  /// 密钥，并作废同步配置与身份。
+  ///
+  /// **不动备份目录**：重置前生成的那份快照必须保留，否则一旦误点就再也回不来
+  /// （旧实现 `resetAll()` 后紧跟 `clearAllBackups()`，把刚做的备份和
+  /// 永久保留的 discarded-* 存档一起删了）。调用方应先关闭同步。
+  Future<void> resetAllSettings() async {
+    await _requireBackupBeforeDestructive('重置全部设置');
+    final db = await DatabaseHelper.instance.database;
+    await db.transaction((txn) async {
+      await _clearBusinessTables(txn, const [
+        'score_record_logs',
+        'score_record_archives',
+        'score_records',
+        'students',
+        'groups',
+        'score_items',
+        'course_schedule',
+        'schedule_adjustment',
+        'usb_keys',
+        'app_settings',
+      ], clearSyncState: true);
+      // 业务表都删了，再补清一次（上面的每表 sync 索引清理已覆盖业务表，
+      // 这里把可能的孤儿索引全部清掉）。
+      await txn.delete('sync_entity_index');
+    });
     await DatabaseHelper.instance.reloadAll();
   }
 }

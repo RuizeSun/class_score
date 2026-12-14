@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
+    show GlassToastType;
 import 'package:provider/provider.dart';
 import '../../models/score_item.dart';
 import '../../providers/score_provider.dart';
@@ -13,6 +15,7 @@ import '../../providers/personalization_provider.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/ranking.dart';
 import '../../widgets/glass_buttons.dart';
+import '../../widgets/app_message.dart';
 import '../../widgets/glass_controls.dart';
 import '../../widgets/glass_inputs.dart';
 import '../../widgets/loading_state.dart';
@@ -678,17 +681,14 @@ class _RecordManagementViewState extends State<RecordManagementView>
 
       _selectedRecordIds.removeAll(ids);
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('已为 ${ids.length} 条记录保存变动原因'),
-          duration: const Duration(seconds: 2),
-        ),
-      );
+      showAppToast(context, message: '已为 ${ids.length} 条记录保存变动原因');
     } catch (_) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
+      showAppToast(
         context,
-      ).showSnackBar(const SnackBar(content: Text('保存失败，请重试')));
+        message: '保存失败，请重试',
+        type: GlassToastType.error,
+      );
     }
   }
 
@@ -1025,7 +1025,7 @@ class _RecordManagementViewState extends State<RecordManagementView>
           ),
           GlassIconAction(
             tooltip: '完成',
-            icon: const Icon(Icons.close),
+            icon: const GlassCloseIcon(),
             size: 34,
             onPressed: _exitBatchMode,
           ),
@@ -1300,15 +1300,15 @@ class _RecycleBinDialogState extends State<RecycleBinDialog> {
         .restoreRecordFromArchive(item['id'] as int);
     if (!mounted) return;
     if (restored == 0) {
-      ScaffoldMessenger.of(
+      showAppToast(
         context,
-      ).showSnackBar(const SnackBar(content: Text('目标学生/小组已不存在，无法恢复')));
+        message: '目标学生/小组已不存在，无法恢复',
+        type: GlassToastType.warning,
+      );
       return;
     }
     setState(() => _items.removeWhere((e) => e['id'] == item['id']));
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('已恢复该记录'), duration: Duration(seconds: 2)),
-    );
+    showAppToast(context, message: '已恢复该记录');
   }
 
   Future<void> _permanentlyDelete(Map<String, dynamic> item) async {

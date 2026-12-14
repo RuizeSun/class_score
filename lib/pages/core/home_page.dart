@@ -1,6 +1,8 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
+    show GlassToastType;
 import 'package:provider/provider.dart';
 import 'package:window_manager/window_manager.dart';
 import '../../models/window_close_action.dart';
@@ -11,6 +13,7 @@ import '../../services/app_shell_service.dart';
 import '../../services/sync/sync_service.dart';
 import '../../services/tray_service.dart';
 import '../../services/window_service.dart';
+import '../../widgets/app_message.dart';
 import '../score/score_input_page.dart';
 import '../analysis/statistics_page.dart';
 import 'bar_icon_action.dart';
@@ -165,18 +168,11 @@ class _HomePageState extends State<HomePage>
 
   void _showLockMessage() {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: const Row(
-          children: [
-            Icon(Icons.lock_outline, color: Colors.white),
-            SizedBox(width: 12),
-            Text('需要先解锁才能操作程序'),
-          ],
-        ),
-        backgroundColor: Colors.red,
-        duration: Duration(seconds: 3),
-      ),
+    showAppToast(
+      context,
+      message: '需要先解锁才能操作程序',
+      type: GlassToastType.error,
+      duration: const Duration(seconds: 3),
     );
   }
 
@@ -303,19 +299,12 @@ class _HomePageState extends State<HomePage>
         : _currentIndex;
 
     if (_useMergedBottomBar) {
-      // 左侧状态图标：**只有锁状态**（纯指示，不可点）+ 同步。
+      // 左侧只放同步状态图标（未配置同步时整组为空）。
       //
-      // 锁状态只在这里出现一次：它是「当前是什么状态」的指示，右侧那枚是
-      // 「动作按钮」（解锁 / 上锁）。早先两边都画锁，用户指出「两边锁的图标
-      // 重复了」——所以左边这枚改成不可点的状态指示，点解锁请用右侧。
+      // 锁不再作为独立的「纯状态指示」放在左侧：用户定稿（2026-12-14）
+      // 「把原本两个锁的图标二合一？改成既能提示当前上锁状态又能表示
+      // 解锁/上锁的」——那枚锁已合并成右侧唯一的 LockToggleAction。
       final leftActions = <Widget>[
-        BarStatusIcon(
-          icon: auth.isUnlocked ? Icons.lock_open_rounded : Icons.lock_rounded,
-          color: auth.isUnlocked
-              ? Colors.green.shade700
-              : Colors.red.shade600,
-          tooltip: auth.isUnlocked ? '已解锁' : '已锁定',
-        ),
         if (syncConfigured)
           const Padding(
             padding: EdgeInsets.only(left: 2),
@@ -323,13 +312,11 @@ class _HomePageState extends State<HomePage>
           ),
       ];
 
-      // 右侧操作图标：密钥 + 上锁。
+      // 右侧操作图标：USB 密钥（已解锁才显示）+ 唯一的锁按钮。
       //
-      // **锁状态只在左侧出现一次**（用户 2026-12-13 指出两边锁图标重复）：
-      // 左侧那枚是「当前状态」的指示（红=已锁/绿=已解锁），右侧这枚是
-      // 「动作」——已锁时是解锁、已解锁时是上锁。两边都叫「锁」看着像重复，
-      // 所以右侧在未解锁时用**钥匙孔**图标（同一个「打开」的语义，形状不同），
-      // 避免两枚锁并排。
+      // 锁按钮合并了原来的「左侧状态锁 + 右侧解锁/上锁动作」：闭锁红 =
+      // 已锁定（点击解锁），开锁绿 = 已解锁（点击上锁）。全栏只此一枚锁形
+      // 图标，状态与动作由同一个按钮承担（详见 LockToggleAction 注释）。
       final rightActions = <Widget>[
         if (auth.isUnlocked)
           BarIconAction(
@@ -338,13 +325,10 @@ class _HomePageState extends State<HomePage>
             tooltip: 'USB 密钥',
             onTap: _showUsbKeyPage,
           ),
-        BarIconAction(
-          icon: auth.isUnlocked
-              ? Icons.power_settings_new_rounded
-              : Icons.lock_open_rounded,
-          color: auth.isUnlocked ? Colors.orange : Colors.red.shade600,
-          tooltip: auth.isUnlocked ? '立即上锁' : '解锁',
-          onTap: auth.isUnlocked ? () => auth.lock() : _showUnlockPage,
+        LockToggleAction(
+          isUnlocked: auth.isUnlocked,
+          onUnlock: _showUnlockPage,
+          onLock: () => auth.lock(),
         ),
       ];
 

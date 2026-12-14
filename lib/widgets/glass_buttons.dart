@@ -261,6 +261,79 @@ class GlassIconAction extends StatelessWidget {
   }
 }
 
+/// 几何居中的「关闭」× 图标。
+///
+/// 不用 Material 的 [Icons.close] 字形：它在玻璃圆钮里实际落墨中心会偏左
+/// 约 2px（2026-12-14 用户截图 + 真实窗口像素测量确认），看起来像「X 键
+/// 不居中」。这里直接用两条对称的圆头线段画在尺寸盒的正中心，
+/// 线端留白与 Material close 一致（总跨度约为尺寸的 58%），
+/// 颜色/默认尺寸仍从 [IconTheme] 继承，可直接作为 GlassIconAction 的 icon。
+class GlassCloseIcon extends StatelessWidget {
+  const GlassCloseIcon({super.key, this.size, this.strokeWidth});
+
+  /// 图标尺寸；为 null 时取 [IconTheme] 的 size，再退回 24。
+  final double? size;
+
+  /// 线宽；为 null 时取尺寸的 8%。
+  final double? strokeWidth;
+
+  @override
+  Widget build(BuildContext context) {
+    final iconTheme = IconTheme.of(context);
+    final dimension = size ?? iconTheme.size ?? 24;
+    return SizedBox(
+      width: dimension,
+      height: dimension,
+      child: CustomPaint(
+        painter: _GlassClosePainter(
+          color: iconTheme.color ?? Colors.black87,
+          strokeWidth: strokeWidth ?? dimension * 0.08,
+          arm: dimension * 0.26,
+        ),
+      ),
+    );
+  }
+}
+
+class _GlassClosePainter extends CustomPainter {
+  const _GlassClosePainter({
+    required this.color,
+    required this.strokeWidth,
+    required this.arm,
+  });
+
+  final Color color;
+  final double strokeWidth;
+  final double arm;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = strokeWidth
+      ..strokeCap = StrokeCap.round
+      ..style = PaintingStyle.stroke
+      ..isAntiAlias = true;
+    final center = size.center(Offset.zero);
+    canvas.drawLine(
+      center + Offset(-arm, -arm),
+      center + Offset(arm, arm),
+      paint,
+    );
+    canvas.drawLine(
+      center + Offset(-arm, arm),
+      center + Offset(arm, -arm),
+      paint,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_GlassClosePainter oldDelegate) =>
+      oldDelegate.color != color ||
+      oldDelegate.strokeWidth != strokeWidth ||
+      oldDelegate.arm != arm;
+}
+
 /// 给非玻璃的点击控件（如 `PopupMenuButton`）套一层玻璃外壳。
 ///
 /// 外壳只负责背景，不参与命中测试，点击仍由内部控件处理。

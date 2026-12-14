@@ -70,10 +70,22 @@ class _PinSetupPageState extends State<PinSetupPage> {
                 currentPin: _isConfirming ? _confirmPin : _pin,
                 onPinChanged: _isConfirming ? _onConfirmChanged : _onPinChanged,
               ),
-              if (_error != null) ...[
-                const SizedBox(height: 16),
-                Text(_error!, style: const TextStyle(color: Colors.red)),
-              ],
+              // 错误提示固定占位：设置页内容整体居中，按需插入/移除会让
+              // 整个键盘上下挪约半个文案高度（表现为按键一跳）。
+              const SizedBox(height: 16),
+              SizedBox(
+                height: 20,
+                child: _error == null
+                    ? null
+                    : Center(
+                        child: Text(
+                          _error!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: Colors.red),
+                        ),
+                      ),
+              ),
             ],
           ),
         ),

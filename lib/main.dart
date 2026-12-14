@@ -457,10 +457,6 @@ class _AppEntryState extends State<AppEntry> with WindowListener {
   /// 放到这里即使有短暂掉帧，用户也已经看到界面，不会被误认为卡死。
   Future<void> _warmGlassAfterFirstFrame() async {
     if (!mounted) return;
-    if (context.read<PersonalizationProvider>().glassQuality ==
-        GlassQuality.minimal) {
-      return;
-    }
     await Future<void>.delayed(const Duration(milliseconds: 300));
     if (!mounted) return;
     await LiquidGlassWidgets.initialize();

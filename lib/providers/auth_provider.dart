@@ -290,6 +290,47 @@ class AuthProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 修改解锁 PIN：先校验当前 PIN，再把 6 位新 PIN 的哈希写入设置。
+  ///
+  /// 不改变当前解锁状态（改 PIN 发生在已解锁的设置页），也不动 USB 密钥：
+  /// 密钥文件与数据库里存的是彼此独立的随机 token，换 PIN 不会让已登记的
+  /// U 盘失效。返回 false 表示当前 PIN 不对或新 PIN 不是 6 位数字。
+  Future<bool> changePin(String currentPin, String newPin) async {
+    if (!verifyPin(currentPin)) return false;
+    if (newPin.length != 6 || int.tryParse(newPin) == null) return false;
+    final hashed = _hashPin(newPin);
+    await DatabaseHelper.instance.setSetting('pin_hash', hashed);
+    _hashedPin = hashed;
+    _currentToken = _generateToken();
+    notifyListeners();
+    return true;
+  }
+
+  /// 解锁凭据 / 设置被清空（或整库被替换）后，丢弃内存状态并重新读取。
+  ///
+  /// 会取消已有定时器并让应用回到「锁定 / 未设置 PIN」的状态：清空 pin_hash
+  /// 之后 AppEntry 会重新进入 PIN 设置页。
+  Future<void> reloadFromDatabase() async {
+    _manualUnlockTimer?.cancel();
+    _usbScanTimer?.cancel();
+    _scheduleCheckTimer?.cancel();
+    _hashedPin = null;
+    _isPinSet = false;
+    _isUnlocked = false;
+    _unlockedByManual = false;
+    _unlockedByUsb = false;
+    _useLongPin = false;
+    _autoLockMinutes = defaultAutoLockMinutes;
+    _currentToken = null;
+    _errorMessage = null;
+    _currentCourseName = null;
+    _usbKeys = [];
+    _courseSchedules = [];
+    _scheduleAdjustments = [];
+    _isInitialized = false;
+    await init();
+  }
+
   bool verifyPin(String pin) {
     if (_hashedPin == null) return false;
     if (pin.length < 6) return false;

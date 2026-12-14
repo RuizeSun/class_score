@@ -36,6 +36,13 @@ dev_dependencies:
         sdk: flutter
     flutter_lints: ^6.0.0
 
+# 本地修补版 liquid_glass_widgets 1.19.0：只改了按压/回弹弹簧（临界阻尼，
+# 去掉欠阻尼过冲与多次回摆，见 third_party/.../src/engine/stretch.dart 的
+# LOCAL PATCH 注释），其余与 pub.dev 1.19.0 一致。
+dependency_overrides:
+    liquid_glass_widgets:
+        path: third_party/liquid_glass_widgets
+
 flutter:
     uses-material-design: true
     assets:

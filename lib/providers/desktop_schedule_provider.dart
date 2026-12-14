@@ -353,6 +353,18 @@ class DesktopScheduleProvider extends ChangeNotifier {
     );
   }
 
+  /// 设置被清空 / 整库替换后重新读取全部桌面课表设置。
+  ///
+  /// 只有「缺省时回退到当前值」的几项需要手动复位，其余键在 [init] 里缺省
+  /// 都会回到默认值。
+  Future<void> reloadFromDatabase() async {
+    _preClassAlertMinutes = 3;
+    _noticeSeconds = 2;
+    _weatherRefreshMinutes = 15;
+    _isInitialized = false;
+    await init();
+  }
+
   /// 课表数据变化时由外部（AuthProvider 的监听）推入。
   void updateSchedules(
     List<Map<String, dynamic>> courseSchedules,

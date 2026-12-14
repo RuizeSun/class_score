@@ -190,9 +190,17 @@ class _GlassControlRow extends StatelessWidget {
         contentPadding ??
         EdgeInsets.symmetric(horizontal: 16, vertical: dense ? 8 : 12);
 
-    // 字重 / 字号与 GlassListTile 对齐：15 w500 标题、12.5 65% 副标题。
+    // 标题/副标题的排版。
+    //
+    // **行高必须取整**：Windows 上中文（微软雅黑回退字形）按像素栅格提示绘制，
+    // 同样的 w500 字重落在整数 y 上笔画就实、落在小数 y 上笔画就发虚。以前
+    // 标题 15pt×默认行高 + 副标题 12.5pt×默认行高凑出 64.875 高的一行，第二行
+    // 的标题就被顶到小数像素上——同一个组件、同一个 TextStyle，肉眼却像
+    // 「一个粗一个细」（用户 2026-12-14 截图反馈）。这里固定成整数行高：
+    // 标题 15×1.4 = 21、副标题 12×1.5 = 18，加 2 间距与 24 内边距，每行恰好 65。
     final baseStyle = TextStyle(
       fontSize: dense ? 14 : 15,
+      height: dense ? 1.5 : 1.4,
       fontWeight: FontWeight.w500,
       color: scheme.onSurface,
     );
@@ -216,7 +224,8 @@ class _GlassControlRow extends StatelessWidget {
                   DefaultTextStyle(
                     style: DefaultTextStyle.of(context).style.merge(
                       baseStyle.copyWith(
-                        fontSize: dense ? 12 : 12.5,
+                        fontSize: 12,
+                        height: 1.5,
                         fontWeight: FontWeight.w400,
                         color: scheme.onSurface.withValues(alpha: 0.65),
                       ),

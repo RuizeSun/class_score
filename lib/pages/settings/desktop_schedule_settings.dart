@@ -29,13 +29,67 @@ class DesktopScheduleSettingsView extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        // 详细说明默认折叠：页面主体只留标题与控件（用户要求简洁）。
+        const SettingsHelpCard(
+          title: '桌面课表说明',
+          entries: [
+            SettingsHelpEntry(
+              label: '课表胶囊',
+              text: '开启后会在屏幕上方居中浮出一颗常驻的课表胶囊（不影响本窗口）。',
+            ),
+            SettingsHelpEntry(
+              label: '桌面悬浮球',
+              text: '桌面常驻的小圆球入口；与课表开关相互独立，课表关掉时球依然在。'
+                  '显示课表胶囊时球贴在胶囊右侧（与胶囊同色同高，两者作为整体居中于屏幕）；'
+                  '没有胶囊时停在屏幕右上角，可拖动调整；'
+                  '主窗口在屏幕上时球会淡出隐藏，最小化 / 收进托盘后淡入。',
+            ),
+            SettingsHelpEntry(
+              label: '悬浮球外观与操作',
+              text: '与胶囊同色同高（球径 = 胶囊高度 × 整体缩放），中间是 Material「毕业帽」图标；'
+                  '球的高度固定跟随胶囊，不单独设置大小。'
+                  '单击悬浮球唤起主窗口，右键是「显示 / 隐藏 / 退出」菜单；'
+                  '球贴着课表胶囊时位置与大小都由胶囊决定，不响应拖动。',
+            ),
+            SettingsHelpEntry(
+              label: '外观（桌面态）',
+              text: '无程序遮挡、只看得到桌面时的样式；胶囊水平居中悬浮，不会盖住桌面左侧的快捷方式。'
+                  '显示位置：水平居中，顶部 / 中央偏上 / 底部三选一。'
+                  '窗口层级：桌面级贴在桌面、被其它窗口遮挡；置顶显示始终盖在所有窗口之上。'
+                  '鼠标穿透开启后胶囊本身不响应鼠标点击；胶囊之外始终不响应，桌面图标照常可用。',
+            ),
+            SettingsHelpEntry(
+              label: '外观（有程序在前台时）',
+              text: '开启后，检测到有程序窗口在前台（不含桌面与任务栏）时自动换用另一套位置、大小等样式；'
+                  '回到桌面再换回来。关闭时（默认）任何时刻都用上面的桌面态外观。'
+                  '前台窗口层级默认置顶显示，避免被程序窗口挡住；前台鼠标穿透与桌面态相互独立；'
+                  '盖在程序上时通常调小一点，少挡内容。',
+            ),
+            SettingsHelpEntry(
+              label: '提示时机',
+              text: '临近上课的提前提醒、横幅时长，以及倒计时与提醒语各自的显示时间。'
+                  '提前提醒时间：下节课开始前多久开始提醒；'
+                  '横幅时长：蓝色横幅出现后停留多久再切换到下一状态；'
+                  '倒计时显示时间：上课倒计时里「距上课还剩 …」明细每轮显示多久，0 = 不显示倒计时；'
+                  '提醒语显示时间：「准备上课，请回到座位并保持安静…」提醒语每轮显示多久，0 = 不显示提醒语。'
+                  '两个时长都是「不显示」时，倒计时阶段只留背景进度条，不显示文字。',
+            ),
+            SettingsHelpEntry(
+              label: '天气',
+              text: '数据来自 Open-Meteo（免费、无需 API Key），只按城市取当前气温。关闭后胶囊左侧只显示课程。',
+            ),
+            SettingsHelpEntry(
+              label: '预览',
+              text: '下面按当前时间实时渲染胶囊内容（与浮窗用的是同一套组件）。',
+            ),
+          ],
+        ),
         // ---- 总开关 ----
         SettingsGroupCard(
           children: [
             GlassSwitchTile(
               secondary: const Icon(Icons.desktop_windows),
               title: const Text('在桌面上显示课表胶囊'),
-              subtitle: const Text('开启后会在屏幕上方居中浮出一颗常驻的课表胶囊（不影响本窗口）'),
               value: provider.enabled,
               onChanged: provider.setEnabled,
             ),
@@ -43,21 +97,13 @@ class DesktopScheduleSettingsView extends StatelessWidget {
         ),
 
         // ---- 桌面悬浮球 ----
-        const SettingsSectionTitle(
-          title: '桌面悬浮球',
-          subtitle: '桌面常驻的小圆球入口；与上面的课表开关相互独立，课表关掉时球依然在',
-        ),
+        const SettingsSectionTitle(title: '桌面悬浮球'),
         const SizedBox(height: 8),
         SettingsGroupCard(
           children: [
             GlassSwitchTile(
               secondary: const Icon(Icons.circle_outlined),
               title: const Text('在桌面显示悬浮球'),
-              subtitle: const Text(
-                '显示课表胶囊时球贴在胶囊右侧（与胶囊同色同高，两者作为整体居中于屏幕）；'
-                '没有胶囊时停在屏幕右上角，可拖动调整；'
-                '主窗口在屏幕上时球会淡出隐藏，最小化 / 收进托盘后淡入',
-              ),
               value: provider.ballEnabled,
               onChanged: provider.setBallEnabled,
             ),
@@ -65,10 +111,6 @@ class DesktopScheduleSettingsView extends StatelessWidget {
               GlassListTile(
                 leading: const Icon(Icons.school_outlined),
                 title: const Text('悬浮球外观'),
-                subtitle: const Text(
-                  '与胶囊同色同高（球径 = 胶囊高度 × 整体缩放），中间是 Material '
-                  '「毕业帽」图标；球的高度固定跟随胶囊，不单独设置大小',
-                ),
               ),
               GlassListTile(
                 leading: const Icon(Icons.open_with),
@@ -89,26 +131,18 @@ class DesktopScheduleSettingsView extends StatelessWidget {
                   ),
                 ),
               ),
-              const _SettingsHint(
-                '单击悬浮球唤起主窗口，右键是「显示 / 隐藏 / 退出」菜单；'
-                '球贴着课表胶囊时位置与大小都由胶囊决定，不响应拖动。',
-              ),
             ],
           ],
         ),
 
         // ---- 外观（桌面态：无程序遮挡时）----
-        const SettingsSectionTitle(
-          title: '外观（桌面态）',
-          subtitle: '无程序遮挡、只看得到桌面时的样式；胶囊水平居中悬浮，不会盖住桌面左侧的快捷方式',
-        ),
+        const SettingsSectionTitle(title: '外观（桌面态）'),
         const SizedBox(height: 8),
         SettingsGroupCard(
           children: [
             ChoiceTile<DesktopBarPosition>(
               icon: Icons.vertical_align_top,
               title: '显示位置',
-              subtitle: '水平居中；顶部 / 中央偏上 / 底部三选一',
               value: provider.position,
               options: DesktopBarPosition.values,
               labelOf: (value) => value.label,
@@ -117,7 +151,6 @@ class DesktopScheduleSettingsView extends StatelessWidget {
             ChoiceTile<DesktopBarLayer>(
               icon: Icons.layers,
               title: '窗口层级',
-              subtitle: '桌面级：贴在桌面、被其它窗口遮挡；置顶显示：始终盖在所有窗口之上',
               value: provider.layer,
               options: DesktopBarLayer.values,
               labelOf: (value) => value.label,
@@ -126,7 +159,6 @@ class DesktopScheduleSettingsView extends StatelessWidget {
             GlassSwitchTile(
               secondary: const Icon(Icons.mouse),
               title: const Text('鼠标穿透'),
-              subtitle: const Text('开启后胶囊本身不响应鼠标点击；胶囊之外始终不响应，桌面图标照常可用'),
               value: provider.clickThrough,
               onChanged: provider.setClickThrough,
             ),
@@ -154,17 +186,13 @@ class DesktopScheduleSettingsView extends StatelessWidget {
         ),
 
         // ---- 外观（前台态：有程序在前台时）----
-        const SettingsSectionTitle(
-          title: '外观（有程序在前台时）',
-          subtitle: '开启后，检测到有程序窗口在前台（不含桌面与任务栏）时自动换用另一套位置、大小等样式；回到桌面再换回来',
-        ),
+        const SettingsSectionTitle(title: '外观（有程序在前台时）'),
         const SizedBox(height: 8),
         SettingsGroupCard(
           children: [
             GlassSwitchTile(
               secondary: const Icon(Icons.picture_in_picture_alt_outlined),
               title: const Text('有程序在前台时使用另一套外观'),
-              subtitle: const Text('关闭时（默认）任何时刻都用上面的桌面态外观；开启后才按前台状态自动切换'),
               value: provider.foregroundEnabled,
               onChanged: provider.setForegroundEnabled,
             ),
@@ -172,7 +200,6 @@ class DesktopScheduleSettingsView extends StatelessWidget {
               ChoiceTile<DesktopBarPosition>(
                 icon: Icons.vertical_align_top,
                 title: '前台显示位置',
-                subtitle: '有程序在前台时胶囊的落点，同样水平居中',
                 value: provider.foregroundPosition,
                 options: DesktopBarPosition.values,
                 labelOf: (value) => value.label,
@@ -181,7 +208,6 @@ class DesktopScheduleSettingsView extends StatelessWidget {
               ChoiceTile<DesktopBarLayer>(
                 icon: Icons.layers,
                 title: '前台窗口层级',
-                subtitle: '默认置顶显示，避免被程序窗口挡住；可改回桌面级',
                 value: provider.foregroundLayer,
                 options: DesktopBarLayer.values,
                 labelOf: (value) => value.label,
@@ -190,7 +216,6 @@ class DesktopScheduleSettingsView extends StatelessWidget {
               GlassSwitchTile(
                 secondary: const Icon(Icons.mouse),
                 title: const Text('前台鼠标穿透'),
-                subtitle: const Text('与桌面态的鼠标穿透相互独立'),
                 value: provider.foregroundClickThrough,
                 onChanged: provider.setForegroundClickThrough,
               ),
@@ -207,7 +232,6 @@ class DesktopScheduleSettingsView extends StatelessWidget {
               SliderTile(
                 icon: Icons.format_size,
                 title: '前台整体缩放',
-                subtitle: '盖在程序上时通常调小一点，少挡内容',
                 value: provider.foregroundScale,
                 min: 0.8,
                 max: 1.6,
@@ -220,17 +244,13 @@ class DesktopScheduleSettingsView extends StatelessWidget {
         ),
 
         // ---- 提示时机 ----
-        const SettingsSectionTitle(
-          title: '提示时机',
-          subtitle: '临近上课的提前提醒、横幅时长，以及倒计时与提醒语各自的显示时间',
-        ),
+        const SettingsSectionTitle(title: '提示时机'),
         const SizedBox(height: 8),
         SettingsGroupCard(
           children: [
             NumberChoiceTile(
               icon: Icons.timer_outlined,
               title: '提前提醒时间',
-              subtitle: '下节课开始前多久开始提醒（图二「即将上课」→ 倒计时）',
               value: provider.preClassAlertMinutes,
               options: const [1, 2, 3, 5, 8, 10],
               suffix: '分钟',
@@ -239,7 +259,6 @@ class DesktopScheduleSettingsView extends StatelessWidget {
             NumberChoiceTile(
               icon: Icons.campaign_outlined,
               title: '「即将上课 / 上课」横幅时长',
-              subtitle: '蓝色横幅出现后停留多久再切换到下一状态',
               value: provider.noticeSeconds,
               options: const [1, 2, 3, 5],
               suffix: '秒',
@@ -248,7 +267,6 @@ class DesktopScheduleSettingsView extends StatelessWidget {
             NumberChoiceTile(
               icon: Icons.hourglass_bottom,
               title: '倒计时显示时间',
-              subtitle: '上课倒计时里「距上课还剩 …」明细（图三）每轮显示多久；0 = 不显示倒计时',
               value: provider.countdownSeconds,
               options: const [0, 2, 3, 4, 6, 8, 10, 15],
               suffix: '秒',
@@ -258,30 +276,23 @@ class DesktopScheduleSettingsView extends StatelessWidget {
             NumberChoiceTile(
               icon: Icons.record_voice_over_outlined,
               title: '提醒语显示时间',
-              subtitle: '「准备上课，请回到座位并保持安静…」提醒语（图四）每轮显示多久；0 = 不显示提醒语',
               value: provider.hintSeconds,
               options: const [0, 2, 3, 4, 6, 8, 10, 15],
               suffix: '秒',
               zeroLabel: '不显示',
               onChanged: provider.setHintSeconds,
             ),
-            if (provider.countdownSeconds == 0 && provider.hintSeconds == 0)
-              const _SettingsHint('两个时长都是「不显示」时，倒计时阶段只留背景进度条，不显示文字。'),
           ],
         ),
 
         // ---- 天气 ----
-        const SettingsSectionTitle(
-          title: '天气',
-          subtitle: '数据来自 Open-Meteo（免费、无需 API Key），只按城市取当前气温',
-        ),
+        const SettingsSectionTitle(title: '天气'),
         const SizedBox(height: 8),
         SettingsGroupCard(
           children: [
             GlassSwitchTile(
               secondary: const Icon(Icons.cloud_outlined),
               title: const Text('显示天气'),
-              subtitle: const Text('关闭后胶囊左侧只显示课程'),
               value: provider.weatherEnabled,
               onChanged: provider.setWeatherEnabled,
             ),
@@ -314,36 +325,10 @@ class DesktopScheduleSettingsView extends StatelessWidget {
         ),
 
         // ---- 预览 ----
-        const SettingsSectionTitle(
-          title: '预览',
-          subtitle: '下面按当前时间实时渲染胶囊内容（与浮窗用的是同一套组件）',
-        ),
+        const SettingsSectionTitle(title: '预览'),
         const SizedBox(height: 12),
         const DesktopSchedulePreview(),
       ],
-    );
-  }
-}
-
-/// 设置项下方的一行小字说明（13pt 次级色，与 [SettingsGroupCard] 的
-/// header/footer 同一套排版）。
-class _SettingsHint extends StatelessWidget {
-  const _SettingsHint(this.text);
-
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-      child: Text(
-        text,
-        style: TextStyle(
-          fontSize: SettingsLayout.hintFontSize,
-          color: scheme.onSurface.withValues(alpha: 0.55),
-        ),
-      ),
     );
   }
 }

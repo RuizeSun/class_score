@@ -110,6 +110,20 @@ void main() {
     test('记录为空时返回空串（不写只有表头的文件）', () async {
       expect(await HeavyCompute.buildScoresCsv(const []), '');
     });
+
+    test('字段含逗号 / 引号 / 换行时按 RFC4180 转义，不再错列', () async {
+      final csv = await HeavyCompute.buildScoresCsv([
+        {'id': 1, 'score': 1, 'reason': '认真, 有"引号"' },
+        {'id': 2, 'score': -1, 'reason': '第一行\n第二行'},
+      ]);
+      final lines = csv.trim().split('\n');
+      // 第一行表头
+      expect(lines[0], 'score,reason');
+      // 含逗号与引号的字段被整体加引号，内部引号写两遍
+      expect(lines[1], '1,"认真, 有""引号"""');
+      // 含换行的字段同样被引号包住（换行本身保留在引号内）
+      expect(csv, contains('"第一行\n第二行"'));
+    });
   });
 
   group('HeavyCompute.decodeWorkbook', () {

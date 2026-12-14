@@ -207,6 +207,17 @@ void main() {
     expect(color.computeLuminance(), greaterThan(0.9));
   });
 
+  testWidgets('dock 阴影用 ios26 预设的单层柔和阴影（不叠加自定义双层）', (tester) async {
+    await _pump(tester);
+    final w = tester.widget<GlassContainer>(find.byType(GlassContainer));
+    final shadows = w.settings?.shadow;
+    expect(shadows, isNotNull);
+    expect(shadows!.length, 1);
+    expect(shadows.single.blurRadius, 12);
+    expect(shadows.single.offset, const Offset(0, 6));
+    expect(shadows.single.color, const Color(0x0F000000));
+  });
+
   testWidgets('胶囊高度 = 圆角半径 × 2', (tester) async {
     expect(HomeBottomBar.radius, HomeBottomBar.barHeight / 2);
     await _pump(tester);

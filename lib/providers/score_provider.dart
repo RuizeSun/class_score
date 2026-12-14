@@ -181,6 +181,22 @@ class ScoreProvider extends ChangeNotifier {
     await loadScoreConfig();
   }
 
+  /// 整库数据被替换 / 清空（重置、导入、恢复快照）后，丢弃缓存并重新读取
+  /// 周期、计分规则、记录列表与统计报表——保证仪表盘 / 查询页不残留旧数据。
+  Future<void> reloadFromDatabase() async {
+    await init();
+    await loadRecords(resetFilters: true, notify: false);
+    await loadStatistics(groupId: _filterGroupId, notify: false);
+    _advancedStartPeriod = null;
+    _advancedEndPeriod = null;
+    _advancedGroupId = null;
+    _advancedCountExcludedStudents = false;
+    _advancedResults = [];
+    _advancedTimeRange = null;
+    _analysisStale = false;
+    notifyListeners();
+  }
+
   /// 加载评分记录。支持按 targetType + targetId 筛选，也支持按 groupId 筛选（查小组内所有成员记录）。
   /// 如果不传任何参数，则使用上次 loadRecords 的筛选条件重新加载。
   ///

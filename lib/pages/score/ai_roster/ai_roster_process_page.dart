@@ -6,6 +6,7 @@ import '../../../models/ai_selection_rule.dart';
 import '../../../models/student.dart';
 import '../../../services/ai_roster_service.dart';
 import '../../../services/roster_matcher.dart';
+import '../../../widgets/app_message.dart';
 import '../../../widgets/glass_buttons.dart';
 import '../../../widgets/glass_controls.dart';
 import '../../../widgets/glass_inputs.dart';
@@ -127,9 +128,7 @@ class _AiRosterProcessPageState extends State<AiRosterProcessPage> {
 
   void _snack(String msg) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
-    );
+    showAppToast(context, message: msg);
   }
 
   Set<int> get _selectedIds {

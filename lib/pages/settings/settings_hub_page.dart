@@ -294,7 +294,6 @@ class _SettingsHubPageState extends State<SettingsHubPage>
       expand: true,
       child: SettingsSectionScaffold(
         title: _titleOf(section),
-        subtitle: _subtitleOf(section),
         scrollable: _isScrollable(section),
         child: _buildSectionActions(context),
       ),
@@ -322,38 +321,6 @@ class _SettingsHubPageState extends State<SettingsHubPage>
         return false;
       case SettingsSection.desktopSchedule:
         return true;
-    }
-  }
-
-  /// 各分项统一页头说明。
-  String _subtitleOf(SettingsSection section) {
-    switch (section) {
-      case SettingsSection.personalization:
-        return '选择主题色、玻璃质感档位，并控制锁定状态下的窗口行为。';
-      case SettingsSection.group:
-        return '维护小组，支持查看成员与批量调整分组。';
-      case SettingsSection.student:
-        return '维护学生信息与所属小组，支持从 CSV / Excel 批量导入。';
-      case SettingsSection.scoreItems:
-        return '维护评分页可快速使用的预设评分项。';
-      case SettingsSection.scoringRules:
-        return '统一设置初始分、小组总分计算方式与允许分值范围。';
-      case SettingsSection.courseSchedule:
-        return '维护课程表，支持网格 / 表格编辑与批量导入。';
-      case SettingsSection.desktopSchedule:
-        return '在桌面上常驻显示今日课程、课间与上课倒计时。';
-      case SettingsSection.period:
-        return '查看当前评分周期，并可切换到上一 / 下一周期。';
-      case SettingsSection.usbKey:
-        return '管理用于解锁应用的 U 盘物理密钥。';
-      case SettingsSection.aiProvider:
-        return '配置用于花名册识别的视觉大模型接口（OpenAI 兼容协议）。';
-      case SettingsSection.sync:
-        return '用你自己的对象存储，在多台电脑之间同步班级数据。';
-      case SettingsSection.syncConflicts:
-        return '两端都改过同一条内容时先留在这里。逐条看清差在哪，再选保留哪一份。';
-      case SettingsSection.system:
-        return '密码解锁、数据备份导出与重置操作。';
     }
   }
 

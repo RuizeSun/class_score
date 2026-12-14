@@ -2,15 +2,17 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import 'package:provider/provider.dart';
-import 'package:path/path.dart' as p;
 import 'package:file_picker/file_picker.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import '../../providers/auth_provider.dart';
 import '../../providers/group_provider.dart';
 import '../../providers/student_provider.dart';
 import '../../providers/score_item_provider.dart';
+import '../../providers/score_provider.dart';
+import '../../providers/personalization_provider.dart';
+import '../../providers/desktop_schedule_provider.dart';
 import '../../services/backup_service.dart';
-import '../../services/heavy_compute.dart';
+import '../../services/sync/sync_service.dart';
 import '../../services/update_service.dart';
 import '../../widgets/glass_controls.dart';
 import '../../widgets/loading_state.dart';
@@ -168,9 +170,14 @@ class _SystemSettingsViewState extends State<SystemSettingsView> {
             GlassSwitchTile(
               secondary: const Icon(Icons.password),
               title: const Text('启用长密码解锁'),
-              subtitle: const Text('开启后解锁时可输入最多100位密码，只要包含原始6位PIN码即可成功解锁'),
               value: auth.useLongPin,
               onChanged: (value) => auth.setUseLongPin(value),
+            ),
+            GlassListTile(
+              leading: const Icon(Icons.key),
+              title: const Text('修改解锁 PIN'),
+              trailing: GlassListTile.chevron,
+              onTap: () => showChangePinDialog(context),
             ),
             SettingsChoiceRow<int>(
               icon: Icons.lock_clock,
@@ -235,7 +242,6 @@ class _SystemSettingsViewState extends State<SystemSettingsView> {
             GlassListTile(
               leading: const Icon(Icons.system_update),
               title: const Text('检查更新'),
-              subtitle: const Text('从 Gitee / GitHub Releases 检查并安装新版本'),
               // 确定性进度的玻璃控件在库里只有 linear；圆形的不定态会
               // `repeat()` 挂死 pumpAndSettle，所以这一格保留 Material 的小转圈
               // ——它是「动画状态」，不是 Material 表面。
@@ -257,6 +263,22 @@ class _SystemSettingsViewState extends State<SystemSettingsView> {
               labelOf: _sourcePreferenceLabel,
               menuWidth: 300,
               onChanged: _selectSourcePreference,
+            ),
+          ],
+        ),
+
+        // 详细说明默认折叠：页面主体只留标题与控件（用户要求简洁）。
+        const SettingsHelpCard(
+          title: '说明',
+          entries: [
+            SettingsHelpEntry(
+              label: '启用长密码解锁',
+              text: '开启后解锁时可输入最多 100 位密码，只要包含原始 6 位 PIN 码即可成功解锁；'
+                  '原始 PIN 仍可通过「修改解锁 PIN」更换。',
+            ),
+            SettingsHelpEntry(
+              label: '检查更新',
+              text: '从 Gitee / GitHub Releases 检查并安装新版本；「更新源顺序」决定优先尝试哪个源，失败时自动用另一个兜底。',
             ),
           ],
         ),
@@ -313,79 +335,182 @@ Future<void> exportDatabase(BuildContext context) async {
     );
     return;
   }
+  // 让用户自己选保存位置：以前只是往程序内部的 backups 目录丢一个文件，
+  // 界面只闪一条带路径的 toast，用户既找不到也没法存到 U 盘 / 网盘。
+  String? target;
   try {
-    // 用户在设置页显式点「导出数据库」：不受节流限制，必定产生一份新备份。
-    // 整库快照期间显示忙碌遮罩，否则窗口会静默冻结、容易被当成卡死。
+    target = await FilePicker.platform.saveFile(
+      dialogTitle: '导出数据库',
+      fileName: _suggestedFileName('class_score', 'db'),
+      type: FileType.custom,
+      allowedExtensions: const ['db'],
+      lockParentWindow: true,
+    );
+  } catch (error) {
+    if (!context.mounted) return;
+    showSettingsMessage(
+      context,
+      message: '打开保存对话框失败：$error',
+      type: GlassToastType.error,
+    );
+    return;
+  }
+  if (target == null || target.isEmpty) return;
+  // Windows 的保存对话框不会自动补扩展名（allowedExtensions 只是过滤器）。
+  if (!target.toLowerCase().endsWith('.db')) target = '$target.db';
+  if (!context.mounted) return;
+  try {
     final path = await runBusy(
       context,
-      () => BackupService.instance.createBackup(force: true),
+      () => BackupService.instance.exportDatabaseToFile(target!),
       message: '正在导出数据库…',
     );
     if (!context.mounted) return;
-    showSettingsMessage(context, message: '备份已创建: $path');
+    await _showSavedPathDialog(context, title: '数据库已导出', path: path);
   } catch (e) {
     if (!context.mounted) return;
     showSettingsMessage(
       context,
-      message: '导出失败: $e',
+      message: '导出失败：$e',
       type: GlassToastType.error,
     );
   }
 }
 
+/// 建议文件名：class_score_YYYYMMDD_HHmmss.db（时间戳到秒，避免连续导出重名）。
+String _suggestedFileName(String prefix, String extension) {
+  final now = DateTime.now();
+  String two(int v) => v.toString().padLeft(2, '0');
+  return '$prefix${now.year}${two(now.month)}${two(now.day)}_'
+      '${two(now.hour)}${two(now.minute)}${two(now.second)}.$extension';
+}
+
+/// 导出类操作的完成提示：路径通常很长，toast 会被截断——弹一个可复制的玻璃
+/// 对话框，把最终保存位置完整给用户。
+Future<void> _showSavedPathDialog(
+  BuildContext context, {
+  required String title,
+  required String path,
+}) {
+  return GlassDialog.show<void>(
+    context: context,
+    title: title,
+    content: SizedBox(
+      width: 460,
+      child: SelectableText(path, style: const TextStyle(fontSize: 13)),
+    ),
+    actions: [
+      GlassDialogAction(
+        label: '知道了',
+        isPrimary: true,
+        onPressed: () => Navigator.of(context, rootNavigator: true).pop(),
+      ),
+    ],
+  );
+}
+
+/// 导入数据库（覆盖）。
+///
+/// 现在主路径是导入「导出数据库」生成的 `.db` 整库快照（走 restoreBackup：
+/// 先校验 integrity_check、把当前库留档成 discarded-*.db、失败自动回滚）；
+/// 仍兼容旧版导出的 `.json` 业务数据。旧实现只收 .json，而「导出数据库」
+/// 导出的是 .db——用户根本没法把刚导出的文件再导回来。
 Future<void> importDatabase(BuildContext context) async {
-  await showPinDialog(context, (pin) async {
-    final auth = context.read<AuthProvider>();
-    if (!auth.verifyPin(pin)) {
-      showSettingsMessage(
-        context,
-        message: 'PIN 验证失败',
-        type: GlassToastType.error,
-      );
-      return;
-    }
-    // 使用文件选择器让用户挑选本地 JSON 文件
+  String? path;
+  try {
     final result = await FilePicker.platform.pickFiles(
+      dialogTitle: '选择要导入的数据库文件',
       type: FileType.custom,
-      allowedExtensions: ['json'],
+      allowedExtensions: const ['db', 'json'],
     );
-    if (result == null || result.files.isEmpty) {
-      // 用户取消选择
-      if (!context.mounted) return;
-      showSettingsMessage(
-        context,
-        message: '未选择文件',
-        type: GlassToastType.warning,
-      );
-      return;
-    }
-    final path = result.files.single.path;
-    if (path == null) {
-      if (!context.mounted) return;
-      showSettingsMessage(
-        context,
-        message: '文件路径无效',
-        type: GlassToastType.error,
-      );
-      return;
-    }
-    // 读取 + 解码 + 清库 + 写回整库：耗时且会阻塞，期间给出明确反馈。
-    // 上面 await 过文件选择器，用 context 前先确认页面还在。
-    if (!context.mounted) return;
-    final success = await runBusy(
-      context,
-      () async {
-        final jsonStr = await File(path).readAsString();
-        return BackupService.instance.importFromJson(jsonStr);
-      },
-      message: '正在导入数据库…',
-    );
+    path = result?.files.single.path;
+  } catch (error) {
     if (!context.mounted) return;
     showSettingsMessage(
       context,
-      message: success ? '导入成功' : '导入失败',
-      type: success ? GlassToastType.success : GlassToastType.error,
+      message: '打开选择对话框失败：$error',
+      type: GlassToastType.error,
     );
+    return;
+  }
+  if (path == null || path.isEmpty) return;
+  if (!context.mounted) return;
+
+  final isJson = path.toLowerCase().endsWith('.json');
+  final confirmed = await confirmSettings(
+    context,
+    title: '导入数据库（覆盖）',
+    message:
+        '当前的全部数据会被这份文件替换（.db 快照会整库替换，.json 只替换业务数据）。\n\n'
+        '导入前会自动为当前数据留一份快照，可在备份目录的 discarded-*.db 找回。\n'
+        '若正在使用多端同步，导入后同步会被关闭，需要手动重新开启。',
+    confirmLabel: '覆盖导入',
+    destructive: true,
+  );
+  if (!confirmed || !context.mounted) return;
+
+  await showPinDialog(context, (pin) async {
+    final auth = context.read<AuthProvider>();
+    if (!auth.verifyPin(pin)) {
+      if (context.mounted) {
+        showSettingsMessage(
+          context,
+          message: 'PIN 验证失败',
+          type: GlassToastType.error,
+        );
+      }
+      return;
+    }
+    if (!context.mounted) return;
+    try {
+      final ok = await runBusy(
+        context,
+        () async {
+          // 整库替换 / 业务数据整批重写：旧的同步水位与身份都已对不上，
+          // 先关同步（同时关掉变更捕获），避免把导入过程当成本机改动上传。
+          await SyncService.instance.disable();
+          if (isJson) {
+            final jsonStr = await File(path!).readAsString();
+            return await BackupService.instance.importFromJson(jsonStr);
+          }
+          final restored = await BackupService.instance.restoreBackup(
+            path!,
+            archivePrevious: true,
+          );
+          // .db 快照里带着导出那一刻的同步设置：恢复后同样关掉同步，
+          // 需要时由用户在「多端同步」里重新开启。
+          if (restored) await SyncService.instance.disable();
+          return restored;
+        },
+        message: isJson ? '正在导入数据库…' : '正在校验并导入数据库…',
+      );
+      if (!context.mounted) return;
+      if (!ok) {
+        showSettingsMessage(
+          context,
+          message: '导入失败：文件不是有效的 class_score 数据，已保持原数据不变',
+          type: GlassToastType.error,
+        );
+        return;
+      }
+      SyncService.instance.invalidateConfig();
+      await SyncService.instance.primeStatus();
+      // 整库被替换：PIN 也可能来自另一份数据，必须连同解锁状态一起重读，
+      // 否则内存里还在用旧 PIN 校验。
+      await _reloadAllData(context, reloadAuthState: true);
+      if (!context.mounted) return;
+      showSettingsMessage(
+        context,
+        message: isJson ? '导入成功（同步已关闭，需要时请重新开启）' : '数据库已导入，原数据已留档（同步已关闭）',
+      );
+    } catch (e) {
+      if (!context.mounted) return;
+      showSettingsMessage(
+        context,
+        message: '导入失败：$e',
+        type: GlassToastType.error,
+      );
+    }
   });
 }
 
@@ -393,142 +518,246 @@ Future<void> exportScores(BuildContext context) async {
   await showPinDialog(context, (pin) async {
     final auth = context.read<AuthProvider>();
     if (!auth.verifyPin(pin)) {
+      if (context.mounted) {
+        showSettingsMessage(
+          context,
+          message: 'PIN 验证失败',
+          type: GlassToastType.error,
+        );
+      }
+      return;
+    }
+    if (!context.mounted) return;
+
+    String? target;
+    try {
+      target = await FilePicker.platform.saveFile(
+        dialogTitle: '导出积分为表格',
+        fileName: _suggestedFileName('scores', 'csv'),
+        type: FileType.custom,
+        allowedExtensions: const ['csv'],
+        lockParentWindow: true,
+      );
+    } catch (error) {
+      if (!context.mounted) return;
       showSettingsMessage(
         context,
-        message: 'PIN 验证失败',
+        message: '打开保存对话框失败：$error',
         type: GlassToastType.error,
       );
       return;
     }
+    if (target == null || target.isEmpty) return;
+    if (!target.toLowerCase().endsWith('.csv')) target = '$target.csv';
+    if (!context.mounted) return;
+
     try {
-      // 获取 JSON 数据并转换为 CSV 表格。
-      // 拼接可能涉及上万条记录，交给后台 isolate，导出期间窗口不再冻结。
-      final csvContent = await runBusy(
+      final written = await runBusy(
         context,
-        () async {
-          final jsonStr = await BackupService.instance.exportToJson();
-          final Map<String, dynamic> data =
-              await HeavyCompute.decodeJson(jsonStr) as Map<String, dynamic>;
-          final rows = <Map<String, Object?>>[
-            for (final rec in (data['score_records'] as List<dynamic>? ??
-                const []))
-              if (rec is Map) Map<String, Object?>.from(rec),
-          ];
-          return HeavyCompute.buildScoresCsv(rows);
-        },
+        () => BackupService.instance.exportScoresCsv(target!),
         message: '正在导出积分表格…',
       );
-      // 将 CSV 保存为文件，文件名包含时间戳
-      final timestamp = DateTime.now()
-          .toIso8601String()
-          .replaceAll(':', '-')
-          .replaceAll('.', '-');
-      final fileName = 'scores_$timestamp.csv';
-      await BackupService.instance.ensureBackupDir();
-      final filePath = p.join(BackupService.instance.backupDir, fileName);
-      final file = File(filePath);
-      await file.writeAsString(csvContent);
       if (!context.mounted) return;
-      showSettingsMessage(context, message: '积分已导出为表格至 $filePath');
+      if (!written) {
+        showSettingsMessage(
+          context,
+          message: '暂无评分记录可导出',
+          type: GlassToastType.warning,
+        );
+        return;
+      }
+      await _showSavedPathDialog(context, title: '积分表格已导出', path: target);
     } catch (e) {
       if (!context.mounted) return;
       showSettingsMessage(
         context,
-        message: '导出积分失败: $e',
+        message: '导出积分失败：$e',
         type: GlassToastType.error,
       );
     }
   });
 }
 
-/// 清除全部评分记录（需要验证PIN）
+/// 清除全部评分记录（需要二次确认 + PIN）。
 Future<void> clearAllScores(BuildContext context) async {
-  // 先让用户确认操作
   final confirmed = await confirmSettings(
     context,
     title: '确认清除',
-    message: '确定要清除所有评分记录吗？此操作不可恢复。',
+    message: '确定要清除所有评分记录吗？回收站与修改历史也会一并清空。\n\n清除前会自动创建一份备份快照。',
     confirmLabel: '清除',
     destructive: true,
   );
-  if (!confirmed) return;
+  if (!confirmed || !context.mounted) return;
 
-  if (!context.mounted) return;
   await showPinDialog(context, (pin) async {
     final auth = context.read<AuthProvider>();
     if (!auth.verifyPin(pin)) {
-      showSettingsMessage(
-        context,
-        message: 'PIN 验证失败',
-        type: GlassToastType.error,
-      );
+      if (context.mounted) {
+        showSettingsMessage(
+          context,
+          message: 'PIN 验证失败',
+          type: GlassToastType.error,
+        );
+      }
       return;
     }
-    await runBusy(
-      context,
-      () => BackupService.instance.resetScoreRecords(),
-      message: '正在清除评分记录…',
-    );
-    // 清除评分记录后需要刷新 ScoreProvider 的缓存数据
-    await context.read<ScoreItemProvider>().loadItems();
     if (!context.mounted) return;
-    showSettingsMessage(context, message: '全部评分记录已清除');
+    try {
+      await runBusy(
+        context,
+        () => BackupService.instance.resetScoreRecords(),
+        message: '正在清除评分记录…',
+      );
+      if (!context.mounted) return;
+      // 记录、统计、榜单、回收站全变了：所有相关 Provider 一起重读
+      // （旧实现只调了 ScoreItemProvider.loadItems——刷错了对象，界面纹丝不动）。
+      await _reloadAllData(context);
+      if (!context.mounted) return;
+      showSettingsMessage(context, message: '全部评分记录已清除');
+    } catch (e) {
+      if (!context.mounted) return;
+      showSettingsMessage(
+        context,
+        message: '清除失败：$e',
+        type: GlassToastType.error,
+      );
+    }
   });
 }
 
+/// 重置数据库：清空全部班级业务数据，保留设置与解锁凭据。
 Future<void> resetDatabase(BuildContext context) async {
+  final confirmed = await confirmSettings(
+    context,
+    title: '重置数据库',
+    message:
+        '将清空分组、学生、预设评分项、全部评分记录（含回收站与修改历史）、课程表与调休。\n\n'
+        '设置、解锁 PIN 与已登记的 USB 密钥不受影响；重置前会自动创建一份备份快照。\n\n'
+        '若已开启多端同步，清空会同步到云端和其他设备。',
+    confirmLabel: '重置',
+    destructive: true,
+  );
+  if (!confirmed || !context.mounted) return;
+
   await showPinDialog(context, (pin) async {
     final auth = context.read<AuthProvider>();
     if (!auth.verifyPin(pin)) {
-      showSettingsMessage(
-        context,
-        message: 'PIN 验证失败',
-        type: GlassToastType.error,
-      );
+      if (context.mounted) {
+        showSettingsMessage(
+          context,
+          message: 'PIN 验证失败',
+          type: GlassToastType.error,
+        );
+      }
       return;
     }
-    await runBusy(
-      context,
-      () => BackupService.instance.resetAll(),
-      message: '正在重置数据库…',
-    );
-    // 重置数据库后需要刷新所有 Provider 的缓存数据
-    await Future.wait([
-      context.read<GroupProvider>().loadGroups(),
-      context.read<StudentProvider>().loadStudents(),
-      context.read<ScoreItemProvider>().loadItems(),
-    ]);
     if (!context.mounted) return;
-    showSettingsMessage(context, message: '数据库已重置');
+    try {
+      await runBusy(
+        context,
+        () => BackupService.instance.resetAll(),
+        message: '正在重置数据库…',
+      );
+      if (!context.mounted) return;
+      await _reloadAllData(context);
+      if (!context.mounted) return;
+      showSettingsMessage(context, message: '数据库已重置');
+    } catch (e) {
+      if (!context.mounted) return;
+      showSettingsMessage(
+        context,
+        message: '重置失败：$e',
+        type: GlassToastType.error,
+      );
+    }
   });
 }
 
+/// 重置全部设置（恢复出厂）：数据、设置、PIN、USB 密钥与同步配置全部重置。
 Future<void> resetAllSettings(BuildContext context) async {
+  final confirmed = await confirmSettings(
+    context,
+    title: '重置全部设置',
+    message:
+        '将清空全部数据，并把所有设置恢复为默认值：主题色、计分规则、解锁 PIN、USB 密钥、AI 服务商与多端同步配置都会被重置，应用会回到首次设置 PIN 的页面。\n\n'
+        '重置前会自动创建一份备份快照，备份文件会保留（不会被删除）。',
+    confirmLabel: '重置全部',
+    destructive: true,
+  );
+  if (!confirmed || !context.mounted) return;
+
   await showPinDialog(context, (pin) async {
     final auth = context.read<AuthProvider>();
     if (!auth.verifyPin(pin)) {
-      showSettingsMessage(
-        context,
-        message: 'PIN 验证失败',
-        type: GlassToastType.error,
-      );
+      if (context.mounted) {
+        showSettingsMessage(
+          context,
+          message: 'PIN 验证失败',
+          type: GlassToastType.error,
+        );
+      }
       return;
     }
-    await runBusy(
-      context,
-      () async {
-        await BackupService.instance.resetAll();
-        await BackupService.instance.clearAllBackups();
-      },
-      message: '正在重置全部设置…',
-    );
-    // 重置全部设置后需要刷新所有 Provider 的缓存数据
-    await Future.wait([
-      context.read<GroupProvider>().loadGroups(),
-      context.read<StudentProvider>().loadStudents(),
-      context.read<ScoreItemProvider>().loadItems(),
-    ]);
     if (!context.mounted) return;
-    showSettingsMessage(context, message: '全部设置已重置');
+    try {
+      await runBusy(
+        context,
+        () async {
+          await SyncService.instance.disable();
+          await BackupService.instance.resetAllSettings();
+        },
+        message: '正在重置全部设置…',
+      );
+      if (!context.mounted) return;
+      SyncService.instance.invalidateConfig();
+      await _reloadAllData(context, settingsReset: true);
+      if (!context.mounted) return;
+      showSettingsMessage(context, message: '已恢复出厂设置，请重新设置解锁 PIN');
+    } catch (e) {
+      if (!context.mounted) return;
+      showSettingsMessage(
+        context,
+        message: '重置失败：$e',
+        type: GlassToastType.error,
+      );
+    }
   });
+}
+
+/// 数据类操作完成后的统一刷新：把各 Provider 的缓存全部从数据库重读。
+///
+/// 旧实现只刷新 Group / Student / ScoreItem 中的两三个，且清空评分后还刷错了
+/// ScoreItemProvider——仪表盘、查询页、课表仍然显示旧数据，直到重启。
+Future<void> _reloadAllData(
+  BuildContext context, {
+  bool settingsReset = false,
+  bool reloadAuthState = false,
+}) async {
+  final group = context.read<GroupProvider>();
+  final student = context.read<StudentProvider>();
+  final item = context.read<ScoreItemProvider>();
+  final score = context.read<ScoreProvider>();
+  final auth = context.read<AuthProvider>();
+  final personalization = context.read<PersonalizationProvider>();
+  final desktop = context.read<DesktopScheduleProvider>();
+
+  await Future.wait([
+    group.loadGroups(),
+    student.loadStudents(),
+    item.loadItems(),
+  ]);
+  await score.reloadFromDatabase();
+  if (settingsReset) {
+    await desktop.reloadFromDatabase();
+    await personalization.reloadFromDatabase();
+    // Auth 最后重读：清空 pin_hash 后应用会立刻回到 PIN 设置页。
+    await auth.reloadFromDatabase();
+    await SyncService.instance.primeStatus();
+  } else if (reloadAuthState) {
+    // 导入整库后：PIN / 课程表 / USB 密钥都可能换了，全部重读。
+    await auth.reloadFromDatabase();
+  } else {
+    await auth.loadCourseSchedules();
+    await auth.loadUsbKeys();
+  }
 }

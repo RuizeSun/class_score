@@ -696,10 +696,7 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         // ---- 第一块：日常只需要看这一行 ----
-        const SettingsSectionTitle(
-          title: '同步',
-          subtitle: '把本机的班级数据同步到自己的对象存储，多台机器共用同一份。',
-        ),
+        const SettingsSectionTitle(title: '同步'),
         const SizedBox(height: 8),
         SettingsGroupCard(
           children: [
@@ -890,7 +887,6 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
                   value: _pathStyle,
                   onChanged: (value) => setState(() => _pathStyle = value),
                   title: const Text('使用路径风格'),
-                  subtitle: const Text('自建 / MinIO 一般要开；云厂商一般要关'),
                 ),
                 const SizedBox(height: 8),
                 Row(
@@ -930,14 +926,6 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
                     ),
                   ],
                 ),
-                const SizedBox(height: 6),
-                Text(
-                  '配置文件里包含访问密钥：加密导出需要口令，口令丢了文件就打不开。',
-                  style: TextStyle(
-                    fontSize: SettingsLayout.hintFontSize,
-                    color: Theme.of(context).hintColor,
-                  ),
-                ),
                 if (_testResult != null) ...[
                   const SizedBox(height: 12),
                   Text(
@@ -950,14 +938,6 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
                     ),
                   ),
                 ],
-                const SizedBox(height: 8),
-                Text(
-                  '密钥在这台机器上用 Windows 账户加密保存，换账户登录读不出来，也不会同步到其他机器。',
-                  style: TextStyle(
-                    fontSize: SettingsLayout.hintFontSize,
-                    color: Theme.of(context).hintColor,
-                  ),
-                ),
               ],
             ),
           ),
@@ -966,12 +946,7 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
         // ---- 曾舍弃的数据库：选了「仅保留云端」之后的那份本机数据 ----
         if (_discarded.isNotEmpty) ...[
           const SizedBox(height: SettingsLayout.sectionSpacing),
-          const SettingsSectionTitle(
-            title: '曾舍弃的数据库',
-            subtitle:
-                '在多端同步里选择「仅保留云端」时，原来的本机数据被存成了下面这些文件。'
-                '点一下即可整库换回，换回后同步会自动关闭。',
-          ),
+          const SettingsSectionTitle(title: '曾舍弃的数据库'),
           const SizedBox(height: 8),
           for (final file in _discarded)
             Padding(
@@ -1014,12 +989,7 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
         // 处理掉。现在给一个真的入口——逐条看差在哪、逐条选保留哪一端。
         if (_conflictCount > 0) ...[
           const SizedBox(height: SettingsLayout.sectionSpacing),
-          SettingsSectionTitle(
-            title: '同步冲突',
-            subtitle:
-                '两端都改过同一条内容时，机器不能替你判断哪份是对的，'
-                '所以先保留本机并留在这里等你处理。',
-          ),
+          const SettingsSectionTitle(title: '同步冲突'),
           const SizedBox(height: 8),
           Row(
             children: [
@@ -1033,6 +1003,34 @@ class _SyncSettingsViewState extends State<SyncSettingsView> {
             ],
           ),
         ],
+
+        // 详细说明默认折叠：页面主体只留标题与控件（用户要求简洁）。
+        const SettingsHelpCard(
+          title: '同步说明',
+          entries: [
+            SettingsHelpEntry(
+              label: '使用路径风格',
+              text: '自建 / MinIO 一般要开；云厂商一般要关。',
+            ),
+            SettingsHelpEntry(
+              label: '配置文件',
+              text: '配置文件里包含访问密钥：加密导出需要口令，口令丢了文件就打不开。',
+            ),
+            SettingsHelpEntry(
+              label: '密钥保存',
+              text: '密钥在这台机器上用 Windows 账户加密保存，换账户登录读不出来，也不会同步到其他机器。',
+            ),
+            SettingsHelpEntry(
+              label: '曾舍弃的数据库',
+              text: '在多端同步里选择「仅保留云端」时，原来的本机数据被存成了下面这些文件。'
+                  '点一下即可整库换回，换回后同步会自动关闭。',
+            ),
+            SettingsHelpEntry(
+              label: '同步冲突',
+              text: '两端都改过同一条内容时，机器不能替你判断哪份是对的，所以先保留本机并留在这里等你处理。',
+            ),
+          ],
+        ),
       ],
     );
   }

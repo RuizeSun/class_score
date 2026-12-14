@@ -253,18 +253,12 @@ class _HomeBottomBarState extends State<HomeBottomBar> {
       saturation: isDark ? 1.5 : 1.8,
       rimShade: isDark ? 0.24 : 0.30,
       rimLight: 1.0,
-      shadow: [
-        BoxShadow(
-          color: Colors.black.withValues(alpha: isDark ? 0.32 : 0.14),
-          blurRadius: 20,
-          offset: const Offset(0, 8),
-        ),
-        BoxShadow(
-          color: Colors.black.withValues(alpha: isDark ? 0.24 : 0.08),
-          blurRadius: 4,
-          offset: const Offset(0, 1),
-        ),
-      ],
+      // 阴影**不再自写双层覆盖**，沿用 ios26 预设校准好的单层柔和阴影
+      // （亮色 0x0F000000 / blur 12 / offset(0,6)，约 6% 黑；暗色无阴影）。
+      // 2026-12-14 用户反馈 dock 阴影「有点奇怪」：此前 blur 20 + offset(0,8)
+      // 再叠一层 blur 4，外扩 25~30px，而 dock 距窗口底只有 inset 16px——
+      // 阴影被窗口边缘硬裁，底部留下一道没衰减完的灰带；同时 blur>offset
+      // 让顶部也晕出一圈灰，读作光晕而不是下投影。
     );
   }
 
@@ -322,10 +316,11 @@ class _HomeBottomBarState extends State<HomeBottomBar> {
                 child: CustomPaint(
                   painter: _BarHairline(
                     radius: HomeBottomBar.radius,
-                    // 暗描边：把轮廓从背景勾出来。
+                    // 暗描边：把轮廓从背景勾出来。只保留很淡的一笔（0.09），
+                    // 太重会和阴影叠成「黑线 + 黑带」，轮廓交给顶部高光。
                     edgeColor: isDark
-                        ? Colors.white.withValues(alpha: 0.14)
-                        : Colors.black.withValues(alpha: 0.13),
+                        ? Colors.white.withValues(alpha: 0.10)
+                        : Colors.black.withValues(alpha: 0.09),
                     // 顶缘高光：让这层玻璃看起来有厚度、被光打到。
                     highlightColor: isDark
                         ? Colors.white.withValues(alpha: 0.30)

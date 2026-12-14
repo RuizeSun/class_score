@@ -16,6 +16,8 @@ analyzer:
     - windows/**
     - macos/**
     - linux/**
+    # 本地修补版第三方库（见 pubspec.yaml 的 dependency_overrides）
+    - third_party/**
 include: package:flutter_lints/flutter.yaml
 
 linter:

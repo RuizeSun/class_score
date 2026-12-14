@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:image/image.dart' as img;
 
 import '../../../models/student.dart';
+import '../../../widgets/app_message.dart';
 import '../../../widgets/glass_buttons.dart';
 import '../../../widgets/glass_controls.dart';
 import 'ai_roster_process_page.dart';
@@ -214,9 +215,7 @@ class _AiRosterCapturePageState extends State<AiRosterCapturePage> {
 
   void _showMsg(String msg) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), duration: const Duration(seconds: 3)),
-    );
+    showAppToast(context, message: msg, duration: const Duration(seconds: 3));
   }
 
   @override

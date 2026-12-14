@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
+    show GlassToastType;
 import 'package:provider/provider.dart';
 import '../../providers/score_provider.dart';
 import '../../widgets/glass_buttons.dart';
@@ -116,11 +117,44 @@ class _ScoringRulesViewState extends State<ScoringRulesView> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // ---- 初始分 ----
-        const SettingsSectionTitle(
-          title: '初始分',
-          subtitle: '学生初始分计入个人总分，并参与小组“学生得分总和”与“人均得分”计算。',
+        // 详细规则默认折叠：页面主体只留标题与控件，需要时手动展开。
+        const SettingsHelpCard(
+          title: '计分规则说明',
+          entries: [
+            SettingsHelpEntry(
+              label: '初始分',
+              text: '学生初始分计入个人总分，并参与小组“学生得分总和”与“人均得分”计算。',
+            ),
+            SettingsHelpEntry(
+              label: '小组总分计算方式',
+              text: '学生得分总和：组内学生初始分之和 + 成员当期积分变动总和\n'
+                  '小组自定初始分：小组初始分 + 成员当期积分变动总和\n'
+                  '人均得分：（组内学生初始分之和 + 成员当期积分变动总和）÷ 组人数',
+            ),
+            SettingsHelpEntry(
+              label: '允许分值范围',
+              text: '限制新的评分只能使用指定范围内的分值，对所有学生/小组生效。'
+                  '自定义范围时要求 n1 ≤ 评分分值 ≤ n2。',
+            ),
+            SettingsHelpEntry(
+              label: '快速评分',
+              text: '开启后，进入「评分」标签页时将默认切换到快速评分模式（默认关闭）。',
+            ),
+            SettingsHelpEntry(
+              label: '同名次合并显示',
+              text: '开启后，总分相同的对象显示为同一名次（如 100、100、99 → 第1、第1、第2名），'
+                  '并列名次合并为一个名次块、不同名次之间留出间隔；'
+                  '关闭后名次仍然并列，但每行独立成块、等距排列（默认开启）。',
+            ),
+            SettingsHelpEntry(
+              label: '并列名次按实际位置跳号',
+              text: '开启（默认）后，并列名次占用实际排名位置（100、99、99、98 → 第1、第2、第2、第4名）；'
+                  '关闭后采用紧凑编号（100、99、99、98 → 第1、第2、第2、第3名）。',
+            ),
+          ],
         ),
+        // ---- 初始分 ----
+        const SettingsSectionTitle(title: '初始分'),
         const SizedBox(height: 12),
         Row(
           children: [
@@ -191,31 +225,11 @@ class _ScoringRulesViewState extends State<ScoringRulesView> {
             ],
           ),
         ),
-        const SizedBox(height: 16),
-        GlassContainer.card(
-          width: double.infinity,
-          padding: const EdgeInsets.all(12),
-          surfaceStyle: GlassSurfaceStyle.solid,
-          shape: const LiquidRoundedSuperellipse(borderRadius: 14),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _formulaRow('学生得分总和', '组内学生初始分之和 + 成员当期积分变动总和'),
-              const SizedBox(height: 8),
-              _formulaRow('小组自定初始分', '小组初始分 + 成员当期积分变动总和'),
-              const SizedBox(height: 8),
-              _formulaRow('人均得分', '（组内学生初始分之和 + 成员当期积分变动总和）÷ 组人数'),
-            ],
-          ),
-        ),
 
         const SizedBox(height: SettingsLayout.sectionSpacing),
 
         // ---- 允许分值范围 ----
-        const SettingsSectionTitle(
-          title: '允许分值范围',
-          subtitle: '限制新的评分只能使用指定范围内的分值，对所有学生/小组生效。',
-        ),
+        const SettingsSectionTitle(title: '允许分值范围'),
         const SizedBox(height: 12),
         SizedBox(
           width: double.infinity,
@@ -278,14 +292,6 @@ class _ScoringRulesViewState extends State<ScoringRulesView> {
             ],
           ),
           const SizedBox(height: 8),
-          Text(
-            '允许分值范围为：n1 ≤ 评分分值 ≤ n2',
-            style: TextStyle(
-              fontSize: SettingsLayout.hintFontSize,
-              color: Colors.grey.shade600,
-            ),
-          ),
-          const SizedBox(height: 8),
           Align(
             alignment: Alignment.centerLeft,
             child: GlassActionButton.icon(
@@ -312,7 +318,6 @@ class _ScoringRulesViewState extends State<ScoringRulesView> {
                     : Colors.grey.shade600,
               ),
               title: const Text('默认使用快速评分'),
-              subtitle: const Text('开启后，进入「评分」标签页时将默认切换到快速评分模式（默认关闭）。'),
               value: p.defaultQuickScoring,
               onChanged: (value) =>
                   context.read<ScoreProvider>().setDefaultQuickScoring(value),
@@ -321,10 +326,7 @@ class _ScoringRulesViewState extends State<ScoringRulesView> {
         ),
         // ---- 统计报表 ----
         const SizedBox(height: SettingsLayout.sectionSpacing),
-        const SettingsSectionTitle(
-          title: '统计报表',
-          subtitle: '控制统计报表中学生榜与小组榜的名次显示方式。',
-        ),
+        const SettingsSectionTitle(title: '统计报表'),
         const SizedBox(height: 8),
         SettingsGroupCard(
           children: [
@@ -336,11 +338,6 @@ class _ScoringRulesViewState extends State<ScoringRulesView> {
                     : Colors.grey.shade600,
               ),
               title: const Text('同名次合并显示'),
-              subtitle: const Text(
-                '开启后，总分相同的对象显示为同一名次（如 100、100、99 → 第1、第1、第2名），'
-                '并列名次合并为一个名次块、不同名次之间留出间隔；'
-                '关闭后名次仍然并列，但每行独立成块、等距排列（默认开启）。',
-              ),
               value: p.mergeSameRank,
               onChanged: (value) =>
                   context.read<ScoreProvider>().setMergeSameRank(value),
@@ -353,11 +350,6 @@ class _ScoringRulesViewState extends State<ScoringRulesView> {
                     : Colors.grey.shade600,
               ),
               title: const Text('并列名次按实际位置跳号'),
-              subtitle: const Text(
-                '开启（默认）后，并列名次占用实际排名位置'
-                '（100、99、99、98 → 第1、第2、第2、第4名）；'
-                '关闭后采用紧凑编号（100、99、99、98 → 第1、第2、第2、第3名）。',
-              ),
               value: p.competitionRanking,
               onChanged: (value) =>
                   context.read<ScoreProvider>().setCompetitionRanking(value),
@@ -368,24 +360,4 @@ class _ScoringRulesViewState extends State<ScoringRulesView> {
     );
   }
 
-  Widget _formulaRow(String name, String desc) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Container(
-          margin: const EdgeInsets.only(top: 5),
-          width: 6,
-          height: 6,
-          decoration: const BoxDecoration(
-            color: Colors.grey,
-            shape: BoxShape.circle,
-          ),
-        ),
-        const SizedBox(width: 8),
-        Expanded(
-          child: Text('$name：$desc', style: const TextStyle(fontSize: 13)),
-        ),
-      ],
-    );
-  }
 }

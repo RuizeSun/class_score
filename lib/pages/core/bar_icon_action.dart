@@ -49,41 +49,34 @@ class BarIconAction extends StatelessWidget {
   }
 }
 
-/// 底部栏里的一个**纯状态**图标（不可点）。
+/// 底部栏里**唯一的锁按钮**：同时承担状态指示与解锁/上锁动作。
 ///
-/// 与 [BarIconAction] 分开是刻意的：锁状态只该出现一次，而且是「当前是什么
-/// 状态」的指示，不是按钮。做成可点按钮会让人以为点它能解锁——实际上右侧
-/// 已经有那枚「解锁 / 上锁」动作按钮了，两边再各画一枚锁，用户会指出
-/// 「两边锁的图标重复了」（2026-12-13 原话）。
-class BarStatusIcon extends StatelessWidget {
-  const BarStatusIcon({
+/// 2026-12-14 用户定稿原话：「把原本两个锁的图标二合一？改成既能提示当前
+/// 上锁状态又能表示解锁/上锁的」。此前是左侧一枚不可点的状态锁 + 右侧
+/// 另一枚动作图标（开锁/钥匙/电源），用户连续两次指出两枚并排会让人分不清
+/// 哪个能点。现在全栏只此一枚锁形图标：
+/// * 已锁定 → 红色闭锁（`lock_rounded`），点击走解锁流程；
+/// * 已解锁 → 绿色开锁（`lock_open_rounded`），点击立即上锁。
+/// 颜色、开合形状、tooltip 同时表达「当前是什么状态」与「点了会做什么」。
+class LockToggleAction extends StatelessWidget {
+  const LockToggleAction({
     super.key,
-    required this.icon,
-    required this.tooltip,
-    this.color,
+    required this.isUnlocked,
+    required this.onUnlock,
+    required this.onLock,
   });
 
-  final IconData icon;
-  final String tooltip;
-  final Color? color;
-
-  /// 与 [BarIconAction.extent] 同尺寸，两侧对齐才整齐。
-  static const double extent = BarIconAction.extent;
+  final bool isUnlocked;
+  final VoidCallback onUnlock;
+  final VoidCallback onLock;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final fg = color ?? scheme.onSurface.withValues(alpha: 0.62);
-    return Tooltip(
-      message: tooltip,
-      child: Semantics(
-        label: tooltip,
-        child: SizedBox(
-          width: extent,
-          height: extent,
-          child: Center(child: Icon(icon, size: 18, color: fg)),
-        ),
-      ),
+    return BarIconAction(
+      icon: isUnlocked ? Icons.lock_open_rounded : Icons.lock_rounded,
+      color: isUnlocked ? Colors.green.shade700 : Colors.red.shade600,
+      tooltip: isUnlocked ? '已解锁 · 点击上锁' : '已锁定 · 点击解锁',
+      onTap: isUnlocked ? onLock : onUnlock,
     );
   }
 }

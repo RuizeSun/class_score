@@ -162,10 +162,7 @@ class _AiProviderSettingsViewState extends State<AiProviderSettingsView> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const SettingsSectionTitle(
-          title: '服务商与接口',
-          subtitle: '所有服务商均使用 OpenAI 兼容的 /chat/completions 协议',
-        ),
+        const SettingsSectionTitle(title: '服务商与接口'),
         const SizedBox(height: 8),
         GlassDropdownField<String>(
           initialValue: s.providerId,
@@ -262,19 +259,25 @@ class _AiProviderSettingsViewState extends State<AiProviderSettingsView> {
           ),
         ],
         const SizedBox(height: SettingsLayout.sectionSpacing),
-        const SettingsSectionTitle(title: '说明'),
-        const SizedBox(height: 8),
-        Text(
-          '识别花名册必须使用支持图片输入的视觉模型（如 qwen-vl-plus、gpt-4o-mini、glm-4v）。',
-          style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+        // 详细说明默认折叠：页面主体只留标题与控件（用户要求简洁）。
+        const SettingsHelpCard(
+          title: '说明',
+          entries: [
+            SettingsHelpEntry(
+              label: '协议',
+              text: '所有服务商均使用 OpenAI 兼容的 /chat/completions 协议。',
+            ),
+            SettingsHelpEntry(
+              label: '模型要求',
+              text: '识别花名册必须使用支持图片输入的视觉模型（如 qwen-vl-plus、gpt-4o-mini、glm-4v）。',
+            ),
+            SettingsHelpEntry(
+              label: 'Ollama 本地部署',
+              text: '先在命令行运行 ollama pull 一个视觉模型（如 qwen2.5vl），'
+                  '接口地址填 http://localhost:11434/v1，模型名填对应模型，API Key 留空。',
+            ),
+          ],
         ),
-        const SizedBox(height: 8),
-        Text(
-          'Ollama 本地部署：先在命令行运行 ollama pull 一个视觉模型（如 qwen2.5vl），'
-          '接口地址填 http://localhost:11434/v1，模型名填对应模型，API Key 留空。',
-          style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
-        ),
-        const SizedBox(height: 8),
       ],
     );
   }

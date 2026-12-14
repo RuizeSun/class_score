@@ -162,6 +162,16 @@ void main() {
         findsOneWidget,
         reason: '$title 应使用统一骨架',
       );
+      // 页头只留标题：各分项的页头说明（复述分组内容的“多余描述”）已统一移除
+      expect(
+        tester
+            .widget<SettingsSectionScaffold>(
+              find.byType(SettingsSectionScaffold),
+            )
+            .subtitle,
+        isNull,
+        reason: '$title 的页头不应再显示描述文字',
+      );
       // 页头标题唯一：分项内部不再重复渲染标题（侧边栏同名条目不计入）
       expect(
         find.descendant(
@@ -277,6 +287,14 @@ void main() {
 
     await _openSection(tester, '计分规则');
 
+    // 规则说明默认折叠：页面主体只有标题与控件
+    expect(find.text('计分规则说明'), findsOneWidget);
+    expect(find.textContaining('第1、第2、第2、第4名'), findsNothing);
+    expect(find.textContaining('组内学生初始分之和 + 成员当期积分变动总和'), findsNothing);
+    await tester.tap(find.text('计分规则说明'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('组内学生初始分之和 + 成员当期积分变动总和'), findsOneWidget);
+
     final mergeTile = find.widgetWithText(GlassSwitchTile, '同名次合并显示');
     final skipTile = find.widgetWithText(GlassSwitchTile, '并列名次按实际位置跳号');
     expect(mergeTile, findsOneWidget);
@@ -299,6 +317,28 @@ void main() {
     await tester.tap(mergeTile);
     await tester.pumpAndSettle();
     expect(scoreProvider.mergeSameRankSet, isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('桌面课表与个性化的说明默认折叠，点开后才显示', (tester) async {
+    _useDesktopViewport(tester);
+    await tester.pumpWidget(_buildHub());
+    await tester.pumpAndSettle();
+
+    // 个性化：说明折叠时看不到关闭行为的解释
+    expect(find.text('说明'), findsOneWidget);
+    expect(find.textContaining('点击窗口右上角的关闭按钮时'), findsNothing);
+    await tester.tap(find.text('说明'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('点击窗口右上角的关闭按钮时'), findsOneWidget);
+
+    // 桌面课表：复述选项的说明不再常驻，收进「桌面课表说明」
+    await _openSection(tester, '桌面课表');
+    expect(find.text('桌面课表说明'), findsOneWidget);
+    expect(find.textContaining('检测到有程序窗口在前台'), findsNothing);
+    await tester.tap(find.text('桌面课表说明'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('检测到有程序窗口在前台'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

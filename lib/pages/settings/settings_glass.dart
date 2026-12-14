@@ -3,6 +3,8 @@ import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../../widgets/glass_buttons.dart';
 import '../../widgets/glass_controls.dart';
+import '../../widgets/app_message.dart';
+import '../../widgets/motion.dart';
 
 /// 设置页专用的「iOS inset-grouped」玻璃卡片。
 ///
@@ -198,26 +200,8 @@ VoidCallback showSettingsMessage(
   required String message,
   GlassToastType type = GlassToastType.success,
 }) {
-  final scheme = Theme.of(context).colorScheme;
-  final (IconData icon, Color color) = switch (type) {
-    GlassToastType.success => (Icons.check_circle_rounded, const Color(0xFF34C759)),
-    GlassToastType.error => (Icons.error_rounded, scheme.error),
-    GlassToastType.warning => (Icons.warning_amber_rounded, const Color(0xFFFF9F0A)),
-    GlassToastType.info => (Icons.info_rounded, const Color(0xFF0A84FF)),
-    GlassToastType.neutral => (Icons.info_rounded, scheme.onSurface.withValues(alpha: 0.6)),
-  };
-
-  return GlassToast.show(
-    context,
-    message: message,
-    icon: Icon(icon, color: color),
-    // 语义词只用来取色的话会把绿边一起带出来，这里换成 neutral，
-    // 语义改由上面的图标单独表达。
-    type: GlassToastType.neutral,
-    position: GlassToastPosition.bottom,
-    // 出错的信息需要多看两眼；成功/信息 2 秒足够。
-    duration: Duration(seconds: type == GlassToastType.error ? 3 : 2),
-  );
+  // 具体实现收在 [showAppToast]：玻璃样式 + 浮在 dock 栏上方（不再贴底遮挡）。
+  return showAppToast(context, message: message, type: type);
 }
 
 /// 统一的确认框（替代 `AlertDialog` 的「取消 / 确定」二选一）。
@@ -469,6 +453,138 @@ class SettingsGlassHeader extends StatelessWidget {
           ),
           ...actions,
         ],
+      ),
+    );
+  }
+}
+
+/// 可展开的「说明」卡片：默认折叠，只占一行；点开后显示详细说明。
+///
+/// 用户 2026-12-14 要求设置页保持简洁：解释性文字（公式、各选项含义、注意事项）
+/// 不应常驻在标题/选项下面，统一收进这种折叠卡片里，需要时手动展开查看。
+/// 用法：把原来的 subtitle / 说明段落搬进 entries，页面主体只留标题与控件。
+class SettingsHelpCard extends StatefulWidget {
+  const SettingsHelpCard({
+    super.key,
+    this.title = '说明',
+    required this.entries,
+    this.margin = const EdgeInsets.only(top: 4, bottom: 12),
+  });
+
+  final String title;
+  final List<SettingsHelpEntry> entries;
+  final EdgeInsetsGeometry margin;
+
+  @override
+  State<SettingsHelpCard> createState() => _SettingsHelpCardState();
+}
+
+/// [SettingsHelpCard] 里的一条说明：可选的粗体小标题 + 正文。
+class SettingsHelpEntry {
+  const SettingsHelpEntry({this.label = '', required this.text});
+
+  final String label;
+  final String text;
+}
+
+class _SettingsHelpCardState extends State<SettingsHelpCard> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final duration = AppMotion.resolve(context, AppMotion.fast);
+    return Padding(
+      padding: widget.margin,
+      child: GlassContainer.card(
+        padding: EdgeInsets.zero,
+        surfaceStyle: GlassSurfaceStyle.solid,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Semantics(
+              button: true,
+              expanded: _expanded,
+              label: widget.title,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => setState(() => _expanded = !_expanded),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 14,
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.info_outline,
+                        size: 20,
+                        color: scheme.onSurface.withValues(alpha: 0.72),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          widget.title,
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w500,
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                      ),
+                      AnimatedRotation(
+                        turns: _expanded ? 0.5 : 0,
+                        duration: duration,
+                        curve: AppMotion.curve,
+                        child: Icon(
+                          Icons.expand_more,
+                          size: 20,
+                          color: scheme.onSurface.withValues(alpha: 0.55),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            AppSizeTransition(
+              child: _expanded
+                  ? Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          for (var i = 0; i < widget.entries.length; i++) ...[
+                            if (i > 0) const SizedBox(height: 10),
+                            if (widget.entries[i].label.isNotEmpty) ...[
+                              Text(
+                                widget.entries[i].label,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                  color: scheme.onSurface.withValues(
+                                    alpha: 0.86,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                            ],
+                            Text(
+                              widget.entries[i].text,
+                              style: TextStyle(
+                                fontSize: 13,
+                                height: 1.45,
+                                color: scheme.onSurface.withValues(alpha: 0.68),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    )
+                  : const SizedBox(width: double.infinity),
+            ),
+          ],
+        ),
       ),
     );
   }

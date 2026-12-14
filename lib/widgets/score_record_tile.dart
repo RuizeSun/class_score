@@ -6,6 +6,7 @@ import '../providers/score_provider.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import 'glass_buttons.dart';
+import 'app_message.dart';
 import 'glass_controls.dart';
 import 'glass_inputs.dart';
 import 'student_name_text.dart';
@@ -305,9 +306,11 @@ class RecordActions {
     if (result == null || !context.mounted) return false;
 
     if (!scoreProvider.isScoreAllowed(result.score)) {
-      ScaffoldMessenger.of(
+      showAppToast(
         context,
-      ).showSnackBar(const SnackBar(content: Text('分值不在允许范围内，无法保存')));
+        message: '分值不在允许范围内，无法保存',
+        type: GlassToastType.warning,
+      );
       return false;
     }
     await scoreProvider.editScoreRecord(
@@ -318,9 +321,7 @@ class RecordActions {
       customName: result.customName,
     );
     if (!context.mounted) return false;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('记录已修改'), duration: Duration(seconds: 2)),
-    );
+    showAppToast(context, message: '记录已修改');
     return true;
   }
 
@@ -388,12 +389,7 @@ class RecordActions {
     await context.read<ScoreProvider>().deleteScoreRecords(ids);
     if (!context.mounted) return false;
     onDeleted?.call(ids);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('已删除 ${targets.length} 条评分记录'),
-        duration: const Duration(seconds: 2),
-      ),
-    );
+    showAppToast(context, message: '已删除 ${targets.length} 条评分记录');
     return true;
   }
 }

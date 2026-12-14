@@ -11,6 +11,7 @@ import '../../providers/score_item_provider.dart';
 import '../../models/student.dart';
 import '../../providers/auth_provider.dart';
 import '../../theme/app_theme.dart';
+import '../../widgets/app_message.dart';
 import '../../widgets/glass_buttons.dart';
 import '../../widgets/glass_controls.dart';
 import '../../widgets/glass_inputs.dart';
@@ -176,12 +177,7 @@ class _ScoreInputPageState extends State<ScoreInputPage>
     if (confirmed == true) {
       await context.read<ScoreProvider>().switchToNextPeriod();
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('已切换到下一评分周期'),
-          duration: Duration(seconds: 2),
-        ),
-      );
+      showAppToast(context, message: '已切换到下一评分周期');
     }
   }
 
@@ -408,9 +404,8 @@ class _ScoreInputPageState extends State<ScoreInputPage>
   }
 
   void _showMsg(String msg) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
-    );
+    // 统一走液态玻璃 toast（浮在 dock 上方），不再弹 Material 深色 SnackBar。
+    showAppToast(context, message: msg);
   }
 
   void _setQuickMode(bool value) {

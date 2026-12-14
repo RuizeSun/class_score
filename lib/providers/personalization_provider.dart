@@ -1,11 +1,8 @@
-import 'dart:ffi';
 import 'dart:io' show Platform;
 
-import 'package:ffi/ffi.dart';
 import 'package:flutter/material.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
     show GlassQuality;
-import 'package:win32/win32.dart';
 
 import '../database/database_helper.dart';
 
@@ -42,6 +39,11 @@ class PersonalizationProvider extends ChangeNotifier {
   static const double maxAnalysisSplitRatio = 0.8;
 
   // ---- 玻璃质感档位 ----
+  //
+  // 「高性能」（GlassQuality.minimal）已按用户 2026-12-14 的要求下线：
+  // 实测相对均衡档提升不大，观感还更差。现在只保留 高质感（非 Windows）/ 均衡
+  // 两档；历史数据里存过 minimal 的自动按均衡处理（_supportedQuality），
+  // 不需要改数据库。
   static const String _keyGlassQuality = 'glass_quality';
   static const GlassQuality defaultGlassQuality = GlassQuality.standard;
 
@@ -52,64 +54,52 @@ class PersonalizationProvider extends ChangeNotifier {
   /// 引擎的创建都被拖慢。standard 用轻量 shader，本机实测首帧约 0.6s。
   static bool get _premiumSupported => !Platform.isWindows;
 
-  /// 设置页展示顺序：高质感 → 均衡 → 高性能（Windows 上不展示高质感）。
+  /// 设置页展示顺序：高质感 → 均衡（Windows 上不展示高质感）。
   static List<GlassQuality> get availableGlassQualities => [
     if (_premiumSupported) GlassQuality.premium,
     GlassQuality.standard,
-    GlassQuality.minimal,
   ];
 
   static const Map<GlassQuality, String> glassQualityLabels = {
     GlassQuality.premium: '高质感',
     GlassQuality.standard: '均衡（默认）',
-    GlassQuality.minimal: '高性能',
   };
 
   static const Map<GlassQuality, String> glassQualityDescriptions = {
     GlassQuality.premium: '完整玻璃效果，观感最好；需要较强的显卡',
     GlassQuality.standard: '轻量着色器，保留玻璃观感且负担更小',
-    GlassQuality.minimal: '无自定义 shader，只用背景模糊，最流畅',
   };
 
-  /// 把不支持的档位降级：Windows 上 premium → standard。
+  /// 把不支持的档位降级：Windows 上 premium → standard；
+  /// 已下线的 minimal（历史设置值）→ standard。
   static GlassQuality _supportedQuality(GlassQuality quality) =>
-      !_premiumSupported && quality == GlassQuality.premium
-      ? GlassQuality.standard
-      : quality;
-
-  // ---- 低配机器自动降档 ----
-  //
-  // 教室一体机这类机器常见 i3 + 4GB 内存 + 核显：玻璃的片元着色器全部跑在
-  // 核显上，4GB 的机器还要和系统、浏览器抢内存，standard 档很容易掉到 30fps
-  // 以下。这里在启动时读一次物理内存，低于阈值就把默认档位直接给到「高性能」
-  // ——用户仍可在设置里改回去（用户显式选择永远优先于这里的自动判断）。
-  //
-  // 只影响**没有显式设置过档位**的机器：一旦用户点过任何一档，DB 里就有值，
-  // 这里的自动降档不再生效。
-
-  /// 触发自动降档的物理内存上限（GB）。
-  ///
-  /// 4GB 及以下的机器按「低配」处理；8GB 起不做干预（教室一体机 8GB + 核显
-  /// 在 standard 档下实测可以维持 60fps）。
-  static const double lowSpecMemoryGb = 5.0;
-
-  /// 当前机器是否被判为低配（决定默认档位与设置页的提示）。
-  bool get isLowSpecDevice => _lowSpecDevice;
-  bool _lowSpecDevice = false;
+      (!_premiumSupported && quality == GlassQuality.premium) ||
+              quality == GlassQuality.minimal
+          ? GlassQuality.standard
+          : quality;
 
   GlassQuality _glassQuality = defaultGlassQuality;
   GlassQuality get glassQuality => _glassQuality;
 
   /// Available Material 3 seed colors for user selection.
   static const List<Map<String, dynamic>> availableColors = [
-    {'name': '靛蓝 (默认)', 'color': Colors.indigo},
+    {'name': '靛蓝（默认）', 'color': Colors.indigo},
     {'name': '蓝色', 'color': Colors.blue},
-    {'name': '青色', 'color': Colors.teal},
+    {'name': '天蓝', 'color': Colors.lightBlue},
+    {'name': '青色', 'color': Colors.cyan},
+    {'name': '蓝绿', 'color': Colors.teal},
     {'name': '绿色', 'color': Colors.green},
+    {'name': '青柠', 'color': Colors.lightGreen},
+    {'name': '琥珀', 'color': Colors.amber},
     {'name': '橙色', 'color': Colors.orange},
+    {'name': '深橙', 'color': Colors.deepOrange},
     {'name': '红色', 'color': Colors.red},
+    {'name': '玫瑰红', 'color': Colors.pinkAccent},
     {'name': '粉色', 'color': Colors.pink},
     {'name': '紫色', 'color': Colors.purple},
+    {'name': '深紫', 'color': Colors.deepPurple},
+    {'name': '棕色', 'color': Colors.brown},
+    {'name': '蓝灰', 'color': Colors.blueGrey},
   ];
 
   Future<void> init() async {
@@ -157,49 +147,35 @@ class PersonalizationProvider extends ChangeNotifier {
     }
 
     // 玻璃档位：老用户没有这个 key 按默认档；历史数据里存过 Windows 上
-    // 不支持的 premium 时一并降级，否则启动仍会被多趟 shader 卡住。
-    _lowSpecDevice = _detectLowSpecDevice();
+    // 不支持的 premium、或已下线的 minimal 时一并降级为均衡。
     final storedQuality = await DatabaseHelper.instance.getSetting(
       _keyGlassQuality,
     );
-
-    // 从没选过档位、且本机是低配（如 i3 + 4GB 的教室一体机）时直接给
-    // 「高性能」档：这类机器上玻璃着色器就是帧率的主要瓶颈，默认给均衡档
-    // 相当于把每个新装机的老师都推进卡顿里。用户一旦在设置里点过任何一档，
-    // 库里就有值，这里的自动降档不再生效。
-    final useLowSpecDefault =
-        (storedQuality == null || storedQuality.isEmpty) && _lowSpecDevice;
-
-    _glassQuality = _supportedQuality(
-      useLowSpecDefault
-          ? GlassQuality.minimal
-          : _parseGlassQuality(storedQuality),
-    );
+    final parsedQuality = _parseGlassQuality(storedQuality);
+    _glassQuality = _supportedQuality(parsedQuality);
+    if (parsedQuality != _glassQuality) {
+      // 历史遗留的不支持档位（Windows 的 premium、已下线的 minimal）
+      // 顺带回写为降级后的档位，避免库里一直留着无效值。
+      await DatabaseHelper.instance.setSetting(
+        _keyGlassQuality,
+        _glassQuality.name,
+      );
+    }
 
     _isInitialized = true;
     notifyListeners();
   }
 
-  /// 读一次物理内存判断是否低配机器。
-  ///
-  /// 用 [GlobalMemoryStatusEx]（纯内存调用，几微秒），而不是 Process / WMI
-  /// （要拉起子进程，启动路径上会卡住转圈）。任何异常都按「不是低配」处理：
-  /// 降档是优化，不能因为它让启动失败。
-  static bool _detectLowSpecDevice() {
-    if (!Platform.isWindows) return false;
-    try {
-      final status = calloc<MEMORYSTATUSEX>();
-      try {
-        status.ref.dwLength = sizeOf<MEMORYSTATUSEX>();
-        if (GlobalMemoryStatusEx(status) == 0) return false;
-        final totalGb = status.ref.ullTotalPhys / (1024 * 1024 * 1024);
-        return totalGb.toDouble() <= lowSpecMemoryGb;
-      } finally {
-        calloc.free(status);
-      }
-    } catch (_) {
-      return false;
-    }
+  /// 设置被清空 / 整库替换后，回到默认值并重新从数据库读取。
+  Future<void> reloadFromDatabase() async {
+    _seedColor = Colors.indigo;
+    _allowMinimizeWhenLocked = false;
+    _allowCloseWhenLocked = false;
+    _closeToTray = true;
+    _analysisSplitRatio = defaultAnalysisSplitRatio;
+    _glassQuality = defaultGlassQuality;
+    _isInitialized = false;
+    await init();
   }
 
   static GlassQuality _parseGlassQuality(String? stored) {

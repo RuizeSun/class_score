@@ -83,8 +83,10 @@ class HeavyCompute {
 
   /// 把评分记录拼成 CSV 文本（含表头，排除 `id` 列）。
   ///
-  /// 与旧实现同规则：表头取第一条记录的键顺序，逐行按 `,` 连接；
-  /// 记录为空返回空串（调用方据此不写只有表头的文件）。
+  /// 表头取第一条记录的键顺序；字段按 RFC 4180 转义（包含逗号、双引号、换行
+  /// 的值用双引号包起来，内部双引号写两遍）——旧实现直接 `join(',')`，
+  /// 变动原因里只要有一个逗号，整行就会错列。记录为空返回空串
+  /// （调用方据此不写只有表头的文件）。
   static Future<String> buildScoresCsv(
     List<Map<String, Object?>> records,
   ) async {
@@ -182,11 +184,25 @@ Object? _decodeJsonEntry(String text) => jsonDecode(text);
 String _buildScoresCsvEntry(List<Map<String, Object?>> records) {
   if (records.isEmpty) return '';
   final headers = records.first.keys.where((k) => k != 'id').toList();
-  final buffer = StringBuffer()..writeln(headers.join(','));
+  final buffer = StringBuffer()..writeln(headers.map(_csvField).join(','));
   for (final record in records) {
-    buffer.writeln(headers.map((h) => '${record[h] ?? ''}').join(','));
+    buffer.writeln(
+      headers.map((h) => _csvField(record[h])).join(','),
+    );
   }
   return buffer.toString();
+}
+
+/// CSV 字段转义：只有包含分隔符/引号/换行时才加引号。
+String _csvField(Object? value) {
+  final text = value?.toString() ?? '';
+  if (text.contains(',') ||
+      text.contains('"') ||
+      text.contains('\n') ||
+      text.contains('\r')) {
+    return '"${text.replaceAll('"', '""')}"';
+  }
+  return text;
 }
 
 Future<String> _fileSha256Entry(String path) async {
