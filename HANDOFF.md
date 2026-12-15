@@ -2,7 +2,7 @@
 
 ## 元信息
 
-- last_verified：2026-12-14，**1.7.6 已发版**（commit 见 `build: 1.7.6`）。1.7.5 内容：①主导航改为底部合并液态玻璃胶囊（`home_bottom_bar.dart`、`bar_icon_action.dart`、`home_nav_item.dart`）；②各 Tab 顶部留白统一 `appPageTopPadding = 28`（`lib/theme/app_theme.dart`）；③设置页选择行的菜单变形源改为行尾 0×0 锚点（`lib/pages/settings/settings_glass.dart` 的 `SettingsChoiceRow`）。
+- last_verified：2026-12-15，**1.7.6 已发版**（commit 见 `build: 1.7.6`）。当前工作区含未提交的自动更新安装器修复（见「自动更新安装器」）。1.7.5 内容：①主导航改为底部合并液态玻璃胶囊（`home_bottom_bar.dart`、`bar_icon_action.dart`、`home_nav_item.dart`）；②各 Tab 顶部留白统一 `appPageTopPadding = 28`（`lib/theme/app_theme.dart`）；③设置页选择行的菜单变形源改为行尾 0×0 锚点（`lib/pages/settings/settings_glass.dart` 的 `SettingsChoiceRow`）。
 - 测试基线：`flutter test` **505 passed / 1 skipped**；`flutter analyze` 0 error。
 
 ## 主导航（底部合并胶囊栏）
@@ -44,6 +44,14 @@
 - 已在 `build-windows` 的 `setup-java` 之后加一步 `Ensure unzip is available`：PATH 有就用；Git 有就用 Git 的；都没有就用 Windows 自带 `tar.exe`（bsdtar，能解 zip）生成一个只实现 `unzip -q -o <zip> -d <dir>` 的 shim 写进 `GITHUB_PATH`。
 - 两个坑：①**不要改成固定 `runs-on: windows-2024`**（镜像会退役，问题原样回来）；②**写 shim 时不能用 PowerShell heredoc `@'…'@`**——heredoc 内容从第 1 列开始，会把 YAML 块标量撑坏导致 workflow 解析失败；必须用字符串数组逐行拼再 `-join`。
 - 发版被这一步打断时，tag 与 Release 都没生成，改完 CI 后用 `git commit --allow-empty -m 'build: x.y.z'` 重新触发即可（pubspec 不用再动）。
+
+## 自动更新安装器（2026-12-15 修复，未发版）
+
+- 一体机安装目录是 `D:\Release`，里面还混着中国教育教室软件的 WebView2 缓存（`Program Files\ChinaEdu\SmartClassroom\...\component_crx_cache\...`，路径 >260 字符）。旧脚本快照时递归复制整个 AppDir，Copy-Item 报「未能找到路径…的一部分」，更新在快照阶段就失败回滚。**快照/复制/回滚一律按 release.zip 的 payload 清单（`$script:payloadFiles` / `oldFiles` / `newFiles`）逐文件进行，禁止再递归遍历整个 AppDir。**
+- 用户数据（`data\score.db*`、`data\backups\*`、`backups\*`）永不被快照、复制或回滚删除：`Test-UserDataPath` 在 payload 清单阶段跳过并写 `PAYLOAD_SKIP_USERDATA`。回滚只还原旧文件（`oldFiles`），并删除新版本新增的文件（`newFiles`）。
+- **TargetVersion 必须是新版本号**：`update_dialog.dart` 传 `targetVersion: update.latestVersion` 给 `installUpdate`（必填）。之前误用 `PackageInfo.fromPlatform()`（当前运行的旧版），1.7.5→1.7.6 会传 `target=1.7.5+31`，新 exe 复制完必然版本不匹配回滚。
+- 守卫 `test/update_helper_script_test.dart`（15 条）。2026-12-15 用真实脚本 + stub exe 实测：正常前滚、新版秒退回滚（恢复 5 个旧文件 + 删除 2 个新增文件）、版本不匹配回滚均通过；无关深路径目录完好、score.db 未被覆盖。
+- **已装 1.7.5/1.7.6 的一体机仍带着旧更新器**：必须手动把新版 release.zip 解压覆盖到 `D:\Release`（保留 `data\`）一次，修复才会生效。
 
 ## 发版要点（不变）
 

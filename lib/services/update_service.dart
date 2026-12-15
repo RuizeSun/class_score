@@ -815,12 +815,17 @@ class UpdateService {
   /// 复制到安装目录（不删除任何旧文件，data/score.db 等运行期数据不受影响），
   /// 然后重新启动应用并清理临时目录。
   ///
+  /// [targetVersion] 是这次要安装的**新版本号**（来自 `UpdateCheckResult.latestVersion`），
+  /// 由调用方传入。绝不能取 `PackageInfo.fromPlatform()`：那是当前正在运行的旧版本
+  /// （1.7.5 更新到 1.7.6 时会把 1.7.5 当成目标，新 exe 复制完必然版本不匹配回滚）。
+  ///
   /// [onStage] 上报当前阶段的人话文案。解压 13.9MB 的包在低配一体机上可能要
   /// 十几秒，没有这一层反馈时弹窗只会停在「即将重启」上，看起来像卡死。
   ///
   /// 成功时本方法不会返回（进程已退出）；失败抛异常，由调用方展示错误。
   Future<void> installUpdate(
     File zip, {
+    required String targetVersion,
     void Function(String stage)? onStage,
   }) async {
     final exePath = Platform.resolvedExecutable;
@@ -871,15 +876,13 @@ class UpdateService {
       Directory.systemTemp.path,
       'class_score_update_last.log',
     );
-    // 目标版本号交给脚本：复制完成后它会读新 exe 的 ProductVersion 校验，
-    // 拦住「文件看似复制成功、exe 其实还是旧的」这种静默失败。
-    var targetVersion = '';
-    try {
-      final info = await PackageInfo.fromPlatform();
-      targetVersion = info.buildNumber.isEmpty
-          ? info.version
-          : '${info.version}+${info.buildNumber}';
-    } catch (_) {}
+    // 目标版本号交给脚本：必须是本次要安装的新版本（[targetVersion]），复制完成后
+    // 脚本读新 exe 的 ProductVersion 与它比对，拦住「文件看似复制成功、exe 其实
+    // 还是旧的」这种静默失败。空版本号直接取消，不能拿旧版本号去校验新 exe。
+    final expectedVersion = targetVersion.trim();
+    if (expectedVersion.isEmpty) {
+      throw Exception('缺少目标版本号，已取消本次更新（应用保持运行）');
+    }
     final helperProcess = await Process.start(
       'powershell.exe',
       [
@@ -901,7 +904,7 @@ class UpdateService {
         '-LogCopy',
         logCopyPath,
         '-TargetVersion',
-        targetVersion,
+        expectedVersion,
         if (ownsTempDir) '-Cleanup',
       ],
       // 工作目录不能用 tempDirPath：进程 CWD 指向该目录时 Windows 拒绝删除它，
@@ -1059,11 +1062,49 @@ function Write-Result([string]$status, [string]$reason) {
     } catch { Write-Log ('RESULT_WRITE_FAILED ' + $_.Exception.Message) }
 }
 $script:snapshotDir = Join-Path $TempDir 'snapshot'
+# Only files that the update payload will overwrite are snapshotted. Never walk
+# the whole AppDir: on the classroom machine D:\Release contains unrelated
+# folders (Program Files\ChinaEdu\...\WebView2 cache) with paths longer than
+# 260 characters, and a recursive snapshot of everything fails with
+# 'Could not find a part of the path' before any update can start.
+$script:payloadFiles = @()
+$script:oldFiles = @()
+$script:newFiles = @()
+function Test-UserDataPath([string]$rel) {
+    $lower = $rel.ToLowerInvariant()
+    if ($lower -eq 'data\score.db' -or $lower -eq 'data\score.db-wal' -or $lower -eq 'data\score.db-shm' -or $lower -eq 'data\score.db-journal') { return $true }
+    if ($lower.StartsWith('backups\')) { return $true }
+    if ($lower.StartsWith('data\backups\')) { return $true }
+    return $false
+}
+# Rollback touches ONLY the files this update replaced or added. User data
+# (data\score.db*, backups\) is never snapshotted, restored or removed.
+# A file that did not exist before the update (new payload file) is deleted on
+# rollback, otherwise the old exe would be left next to new-version files.
 function Restore-ProgramFiles {
     Write-Log 'ROLLBACK'
+    $restored = 0
+    $removed = 0
+    $failed = 0
     try {
-        Copy-Item -Path (Join-Path $script:snapshotDir '*') -Destination $AppDir -Recurse -Force
-        Write-Log 'ROLLBACK_COPIED'
+        foreach ($rel in $script:oldFiles) {
+            $from = Join-Path $script:snapshotDir $rel
+            $to = Join-Path $AppDir $rel
+            try {
+                if (-not (Test-Path -LiteralPath $from -PathType Leaf)) { throw ('snapshot missing ' + $rel) }
+                $parent = Split-Path -Parent $to
+                if (-not [string]::IsNullOrEmpty($parent)) { [void][IO.Directory]::CreateDirectory($parent) }
+                Copy-Item -LiteralPath $from -Destination $to -Force -ErrorAction Stop
+                $restored++
+            } catch { $failed++; Write-Log ('ROLLBACK_ITEM_FAILED ' + $rel + ' ' + $_.Exception.Message) }
+        }
+        foreach ($rel in $script:newFiles) {
+            $to = Join-Path $AppDir $rel
+            try {
+                if (Test-Path -LiteralPath $to -PathType Leaf) { Remove-Item -LiteralPath $to -Force -ErrorAction Stop; $removed++ }
+            } catch { $failed++; Write-Log ('ROLLBACK_REMOVE_FAILED ' + $rel + ' ' + $_.Exception.Message) }
+        }
+        Write-Log ('ROLLBACK_COPIED restored=' + $restored + ' removed=' + $removed + ' failed=' + $failed)
     } catch { Write-Log ('ROLLBACK_FAILED ' + $_.Exception.Message) }
 }
 function Start-AppProcess {
@@ -1104,23 +1145,39 @@ try {
     if ($children.Count -eq 1 -and $children[0].PSIsContainer) { $source = $children[0].FullName }
     Write-Log ('SOURCE ' + $source)
 
-    # Snapshot the PROGRAM payload (never user data: data\score.db and backups\).
-    # data\app.so / icudtl.dat / flutter_assets are program payload too - if they are
-    # not snapshotted, a rollback leaves the new Dart snapshot next to the old exe.
+    # Build the payload manifest (relative paths of the files release.zip ships).
+    # Everything else in AppDir (other programs, WebView2 caches, old logs) is
+    # none of this updater's business and must never be traversed or touched.
+    $src = $source.TrimEnd('\')
+    $payloadFiles = @()
+    foreach ($f in @(Get-ChildItem -LiteralPath $src -Recurse -File -Force)) {
+        $rel = $f.FullName.Substring($src.Length).TrimStart('\')
+        if (Test-UserDataPath $rel) { Write-Log ('PAYLOAD_SKIP_USERDATA ' + $rel); continue }
+        $payloadFiles += $rel
+    }
+    if ($payloadFiles.Count -eq 0) { throw 'payload is empty' }
+    if (-not ($payloadFiles -contains $ExeName)) { throw ('payload has no ' + $ExeName) }
+    $script:payloadFiles = $payloadFiles
+    Write-Log ('PAYLOAD files=' + $payloadFiles.Count)
+
+    # Snapshot ONLY the payload files that already exist (those are the ones the
+    # update may overwrite and a rollback must restore). Remember payload files that
+    # do not exist yet so a rollback can delete them again.
     if (Test-Path $script:snapshotDir) { Remove-Item -LiteralPath $script:snapshotDir -Recurse -Force }
-    New-Item -ItemType Directory -Path $script:snapshotDir -Force | Out-Null
-    $userData = @('score.db', 'score.db-wal', 'score.db-shm')
-    $programFiles = @(Get-ChildItem -LiteralPath $AppDir -Force | Where-Object { $_.Name -notin @('data', 'backups') })
-    foreach ($f in $programFiles) { Copy-Item -LiteralPath $f.FullName -Destination $script:snapshotDir -Recurse -Force }
-    $dataDir = Join-Path $AppDir 'data'
-    if (Test-Path -LiteralPath $dataDir) {
-        $dataSnapshot = Join-Path $script:snapshotDir 'data'
-        New-Item -ItemType Directory -Path $dataSnapshot -Force | Out-Null
-        foreach ($f in @(Get-ChildItem -LiteralPath $dataDir -Force | Where-Object { $_.Name -notin $userData })) {
-            Copy-Item -LiteralPath $f.FullName -Destination $dataSnapshot -Recurse -Force
+    [void][IO.Directory]::CreateDirectory($script:snapshotDir)
+    foreach ($rel in $script:payloadFiles) {
+        $existing = Join-Path $AppDir $rel
+        if (Test-Path -LiteralPath $existing -PathType Leaf) {
+            $dst = Join-Path $script:snapshotDir $rel
+            $dstParent = Split-Path -Parent $dst
+            if (-not [string]::IsNullOrEmpty($dstParent)) { [void][IO.Directory]::CreateDirectory($dstParent) }
+            Copy-Item -LiteralPath $existing -Destination $dst -Force -ErrorAction Stop
+            $script:oldFiles += $rel
+        } else {
+            $script:newFiles += $rel
         }
     }
-    Write-Log ('SNAPSHOT files=' + $programFiles.Count)
+    Write-Log ('SNAPSHOT files=' + $script:oldFiles.Count + ' new=' + $script:newFiles.Count)
 
     # Sizes of the payload we are about to install: after the copy we compare the
     # installed files against these, so a "Copy-Item succeeded but the locked exe was
@@ -1139,7 +1196,13 @@ try {
     $copied = $false
     for ($i = 0; $i -lt 15; $i++) {
         try {
-            Copy-Item -Path (Join-Path $source '*') -Destination $AppDir -Recurse -Force -ErrorAction Stop
+            foreach ($rel in $script:payloadFiles) {
+                $from = Join-Path $source $rel
+                $to = Join-Path $AppDir $rel
+                $parent = Split-Path -Parent $to
+                if (-not [string]::IsNullOrEmpty($parent)) { [void][IO.Directory]::CreateDirectory($parent) }
+                Copy-Item -LiteralPath $from -Destination $to -Force -ErrorAction Stop
+            }
             $copied = $true; break
         } catch {
             $wait = 400 * ($i + 1)

@@ -113,6 +113,8 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       // 成功时该方法内部会拉起更新脚本并 exit(0)，不会走到这里
       await UpdateService.instance.installUpdate(
         zip,
+        // 目标版本必须是新版本号；旧版本号会让脚本的 ProductVersion 校验必然失败。
+        targetVersion: widget.update.latestVersion,
         onStage: (stage) {
           if (!mounted) return;
           setState(() => _stage = stage);
