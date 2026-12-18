@@ -219,11 +219,15 @@ class _HomeBottomBarState extends State<HomeBottomBar> {
   /// 两版都错在同一个地方：以为玻璃感来自底色。其实原生玻璃的「亮」来自
   /// **结构**，底色只需要半透明：
   /// 1. 雾面（frost）把透过来的背景压平，形成一层「面」；
-  /// 2. 顶缘高光 + 外圈暗描边把轮廓勾出来（这是「胶囊」被看见的关键）；
+  /// 2. 轮廓完全交给库自己画（ios26 预设的 rimLight + 阴影）——**不要**再
+  ///    叠自绘的 `CustomPaint` 描边：2026-12-18 用户反馈「navbar 颜色看着不太
+  ///    对、分层了」，根因就是 `_BarHairline` 用 superellipse 路径画线、
+  ///    而标准档着色器的 SDF 是普通圆角矩形，两条轮廓错开约 1px，视觉上多
+  ///    出一圈内/外线；
   /// 3. 投影让这层面离开背景浮起来。
   ///
   /// 所以现在底色取高亮度半透明白（比页面更亮），frost 让背景透上来一点，
-  /// 再靠 [_BarHairline] 的描边与投影定形。
+  /// 靠库自己的轮廓与投影定形。
   LiquidGlassSettings _barSettings(ColorScheme scheme) {
     final isDark = scheme.brightness == Brightness.dark;
     final base = LiquidGlassSettings.ios26(context);
@@ -251,8 +255,23 @@ class _HomeBottomBarState extends State<HomeBottomBar> {
       blur: 8,
       blurWeight: 1.0,
       saturation: isDark ? 1.5 : 1.8,
-      rimShade: isDark ? 0.24 : 0.30,
+      // rimShade 交给库自己按档位处理（标准档着色器按 0.30 渲染时会在白底上
+      // 画出一圈明显灰线，与自绘描边叠加就是「分层」）；这里只保留 rimLight。
+      rimShade: 0,
       rimLight: 1.0,
+      // 2026-12-18 第二次排查：edgeAbsorption 归零后仍有 #fafcf8 / #f9fbf7
+      // 两段色。根因在标准档着色器的 PATH B：`bottomDarken = vertCoord * 0.04`
+      // 是一条**无条件**的「底部体积阴影」渐变，再加上 ambientDarken 随高度
+      // 递增 —— 栏顶与栏底天然差 1 个色阶。用库给的开关关掉它：
+      // `bodyMode: clear` 会把 ambientDarken / absorbDarken 都乘 (1 - isClear)
+      // 归零（着色器里唯一能关掉这条渐变的参数），同时保留 rimLight 与模糊。
+      // 对纯白玻璃色而言 clear 与 adaptive 的底色合成结果相同（glassAlpha ≈ 0.9
+      // 足够盖过 0.17 的 frost floor），所以观感只剩「均匀」这一点变化。
+      bodyMode: GlassBodyMode.clear,
+      // 2026-12-18 第一次定位到的另一条暗带：meniscusAbsorption 在 edgeZone=10px
+      // 内按 edgeAbsorption 压暗底色（亮侧 1.4×、暗侧 0.6×）。白底栏上同样读作
+      // 分层，置 0 关掉；轮廓只留 rimLight 的顶缘高光。
+      edgeAbsorption: 0,
       // 阴影**不再自写双层覆盖**，沿用 ios26 预设校准好的单层柔和阴影
       // （亮色 0x0F000000 / blur 12 / offset(0,6)，约 6% 黑；暗色无阴影）。
       // 2026-12-14 用户反馈 dock 阴影「有点奇怪」：此前 blur 20 + offset(0,8)
@@ -307,25 +326,6 @@ class _HomeBottomBarState extends State<HomeBottomBar> {
                   quality: widget.quality,
                   settings: _barSettings(scheme),
                   child: const SizedBox.expand(),
-                ),
-              ),
-            ),
-            // Standard 档下库不画 rimShade，自己补一条描边 + 顶缘高光。
-            Positioned.fill(
-              child: IgnorePointer(
-                child: CustomPaint(
-                  painter: _BarHairline(
-                    radius: HomeBottomBar.radius,
-                    // 暗描边：把轮廓从背景勾出来。只保留很淡的一笔（0.09），
-                    // 太重会和阴影叠成「黑线 + 黑带」，轮廓交给顶部高光。
-                    edgeColor: isDark
-                        ? Colors.white.withValues(alpha: 0.10)
-                        : Colors.black.withValues(alpha: 0.09),
-                    // 顶缘高光：让这层玻璃看起来有厚度、被光打到。
-                    highlightColor: isDark
-                        ? Colors.white.withValues(alpha: 0.30)
-                        : Colors.white.withValues(alpha: 0.90),
-                  ),
                 ),
               ),
             ),
@@ -785,58 +785,4 @@ class _BottomTab extends StatelessWidget {
       ),
     );
   }
-}
-/// 面板外圈的描边 + 顶缘高光（Standard 档下库不会画 rimShade）。
-///
-/// 分两笔，这是「胶囊」被看见的关键：
-/// * **顶缘高光**：沿上半个轮廓描一道亮线，读作玻璃被光打到的边缘；
-/// * **外圈暗线**：整圈极淡的暗描边，把轮廓从背景里勾出来。
-///
-/// 只有一圈均匀暗线时，白玻璃压在近白页面上像一块「贴纸」；加上顶缘高光
-/// 之后才有「一块有厚度的玻璃」的读感。
-class _BarHairline extends CustomPainter {
-  const _BarHairline({
-    required this.radius,
-    required this.edgeColor,
-    required this.highlightColor,
-  });
-
-  final double radius;
-  final Color edgeColor;
-  final Color highlightColor;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final shape = LiquidRoundedSuperellipse(borderRadius: radius);
-    final path = shape.getOuterPath(Offset.zero & size);
-
-    // 1. 外圈暗描边：整圈极淡，定轮廓。
-    canvas.drawPath(
-      path,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1
-        ..color = edgeColor
-        ..isAntiAlias = true,
-    );
-
-    // 2. 顶缘高光：把轮廓的上半段裁出来单独描亮，模拟光打在玻璃顶边。
-    canvas.save();
-    canvas.clipRect(Rect.fromLTWH(0, 0, size.width, size.height * 0.55));
-    canvas.drawPath(
-      path,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.4
-        ..color = highlightColor
-        ..isAntiAlias = true,
-    );
-    canvas.restore();
-  }
-
-  @override
-  bool shouldRepaint(_BarHairline oldDelegate) =>
-      oldDelegate.radius != radius ||
-      oldDelegate.edgeColor != edgeColor ||
-      oldDelegate.highlightColor != highlightColor;
 }

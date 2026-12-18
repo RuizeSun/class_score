@@ -3,7 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
-    show GlassToastType;
+    show GlassToastType, GlassDialog, GlassDialogAction;
 import 'package:provider/provider.dart';
 import '../../models/score_item.dart';
 import '../../providers/score_provider.dart';
@@ -16,6 +16,7 @@ import '../../theme/app_theme.dart';
 import '../../utils/ranking.dart';
 import '../../widgets/glass_buttons.dart';
 import '../../widgets/app_message.dart';
+import '../settings/settings_glass.dart' show showGlassPanel;
 import '../../widgets/glass_controls.dart';
 import '../../widgets/glass_inputs.dart';
 import '../../widgets/loading_state.dart';
@@ -707,15 +708,15 @@ class _RecordManagementViewState extends State<RecordManagementView>
     final customNameController = TextEditingController();
     int? chosenItemId; // null => 自定义
 
-    final result = await showDialog<_SupplementResult>(
+    final result = await GlassDialog.show<_SupplementResult>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
+      title: isBatch ? '批量补充变动原因' : '补充变动原因',
+      maxWidth: 440,
+      barrierDismissible: true,
+      content: StatefulBuilder(
         builder: (ctx, setDialogState) {
           final isCustom = chosenItemId == null;
-          return AlertDialog(
-            title: Text(isBatch ? '批量补充变动原因' : '补充变动原因'),
-            content: SingleChildScrollView(
-              child: Column(
+          return Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -782,32 +783,30 @@ class _RecordManagementViewState extends State<RecordManagementView>
                     hint: '请输入具体变动原因（可选）',
                   ),
                 ],
-              ),
-            ),
-            actions: [
-              GlassActionButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('取消'),
-              ),
-              GlassActionButton(
-                onPressed: () => Navigator.pop(
-                  ctx,
-                  _SupplementResult(
-                    scoreItemId: chosenItemId,
-                    item: chosenItemId == null
-                        ? null
-                        : items.firstWhere((i) => i.id == chosenItemId),
-                    customName: customNameController.text,
-                    reason: reasonController.text,
-                  ),
-                ),
-                variant: GlassActionVariant.prominent,
-                child: const Text('保存'),
-              ),
-            ],
-          );
+              );
         },
       ),
+      actions: [
+        GlassDialogAction(
+          label: '取消',
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(),
+        ),
+        GlassDialogAction(
+          label: '保存',
+          isPrimary: true,
+          onPressed: () => Navigator.of(context, rootNavigator: true).pop(
+            _SupplementResult(
+              scoreItemId: chosenItemId,
+              item: chosenItemId == null
+                  ? null
+                  : items.firstWhere((i) => i.id == chosenItemId),
+              customName: customNameController.text,
+              reason: reasonController.text,
+            ),
+          ),
+        ),
+      ],
     );
 
     reasonController.dispose();
@@ -838,27 +837,30 @@ class _RecordManagementViewState extends State<RecordManagementView>
           '请选择保留记录当前分值，还是改为该评分项的预设分值。';
     }
 
-    return showDialog<bool>(
+    return GlassDialog.show<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('分值不一致'),
-        content: Text(content),
-        actions: [
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('保留原分值'),
-          ),
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            variant: GlassActionVariant.prominent,
-            child: const Text('应用预设分值'),
-          ),
-        ],
-      ),
+      title: '分值不一致',
+      message: content,
+      maxWidth: 420,
+      barrierDismissible: true,
+      actions: [
+        GlassDialogAction(
+          label: '取消',
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(),
+        ),
+        GlassDialogAction(
+          label: '保留原分值',
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(false),
+        ),
+        GlassDialogAction(
+          label: '应用预设分值',
+          isPrimary: true,
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(true),
+        ),
+      ],
     );
   }
 
@@ -867,8 +869,10 @@ class _RecordManagementViewState extends State<RecordManagementView>
     final provider = context.read<ScoreProvider>();
     await provider.purgeExpiredArchives();
     if (!mounted) return;
-    await showDialog<void>(
-      context: context,
+    await showGlassPanel<void>(
+      context,
+      maxWidth: 620,
+      maxHeight: 560,
       builder: (_) => const RecycleBinDialog(),
     );
   }
@@ -1312,25 +1316,25 @@ class _RecycleBinDialogState extends State<RecycleBinDialog> {
   }
 
   Future<void> _permanentlyDelete(Map<String, dynamic> item) async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await GlassDialog.show<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('永久删除'),
-        content: const Text('该记录将被永久删除，其修改记录也将一并清除，且不可恢复。确定继续吗？'),
-        actions: [
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            variant: GlassActionVariant.prominent,
-            tintColor: Colors.red.withValues(alpha: 0.55),
-            foregroundColor: Colors.white,
-            child: const Text('永久删除'),
-          ),
-        ],
-      ),
+      title: '永久删除',
+      message: '该记录将被永久删除，其修改记录也将一并清除，且不可恢复。确定继续吗？',
+      barrierDismissible: true,
+      actions: [
+        GlassDialogAction(
+          label: '取消',
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(false),
+        ),
+        GlassDialogAction(
+          label: '永久删除',
+          isPrimary: true,
+          isDestructive: true,
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(true),
+        ),
+      ],
     );
     if (confirmed != true || !mounted) return;
     await context.read<ScoreProvider>().permanentlyDeleteArchivedRecords([
@@ -1342,12 +1346,19 @@ class _RecycleBinDialogState extends State<RecycleBinDialog> {
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('回收站'),
-      content: SizedBox(
-        width: 540,
-        height: 440,
-        child: _loading
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Padding(
+          padding: EdgeInsets.fromLTRB(20, 18, 20, 6),
+          child: Text(
+            '回收站',
+            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+          ),
+        ),
+        Expanded(
+          child: _loading
             ? const Center(child: CircularProgressIndicator())
             : _items.isEmpty
             ? const Center(child: Text('回收站为空'))
@@ -1388,35 +1399,44 @@ class _RecycleBinDialogState extends State<RecycleBinDialog> {
                             : '周期$period';
                         final subtitle =
                             '${notInGroupTotal ? '不参与小组总分 · ' : ''}$baseSubtitle\n删除于 ${_fmtTime(deletedAt)}';
-                        return ListTile(
-                          dense: true,
-                          title: Row(
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6),
+                          child: Row(
                             children: [
                               Expanded(
-                                child: Text.rich(
-                                  titleSpan,
-                                  overflow: TextOverflow.ellipsis,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text.rich(
+                                            titleSpan,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                        Text(
+                                          _scoreText(score),
+                                          style: TextStyle(
+                                            fontWeight: FontWeight.bold,
+                                            color: score >= 0
+                                                ? Colors.green.shade700
+                                                : Colors.red.shade700,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      subtitle,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(fontSize: 12),
+                                    ),
+                                  ],
                                 ),
                               ),
-                              Text(
-                                _scoreText(score),
-                                style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  color: score >= 0
-                                      ? Colors.green.shade700
-                                      : Colors.red.shade700,
-                                ),
-                              ),
-                            ],
-                          ),
-                          subtitle: Text(
-                            subtitle,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
+                              const SizedBox(width: 8),
                               Text(
                                 _remainingLabel(deletedAt),
                                 style: TextStyle(
@@ -1449,11 +1469,17 @@ class _RecycleBinDialogState extends State<RecycleBinDialog> {
                   ),
                 ],
               ),
-      ),
-      actions: [
-        GlassActionButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('关闭'),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+          child: Align(
+            alignment: Alignment.centerRight,
+            child: GlassActionButton(
+              onPressed: () =>
+                  Navigator.of(context, rootNavigator: true).pop(),
+              child: const Text('关闭'),
+            ),
+          ),
         ),
       ],
     );

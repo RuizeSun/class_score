@@ -224,6 +224,31 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('外壳不再叠自绘描边 / rimShade，轮廓只由库画（防「分层」）', (tester) async {
+    // 2026-12-18 用户反馈「navbar 颜色看着不太对、分层了」：根因是自绘
+    // `_BarHairline` 的 superellipse 路径与标准档着色器的圆角 SDF 轮廓错开，
+    // 再叠 rimShade 0.30，白底上多出一圈内/外线。修法是删掉自绘描边、
+    // rimShade 归 0，轮廓只交给库。
+    await _pump(tester);
+    final w = tester.widget<GlassContainer>(find.byType(GlassContainer));
+    expect(w.settings?.rimShade, 0, reason: 'rimShade 会在白底上画出一圈灰线');
+    expect(w.settings?.rimLight, greaterThan(0), reason: '顶缘高光仍保留');
+    // edgeAbsorption 是标准档着色器 10px 杯壁暗带（#f8faf6 外圈 / #fafcf8 内部），
+    // 在近白的栏上就是「两段颜色」，必须为 0。
+    expect(w.settings?.edgeAbsorption, 0, reason: '杯壁暗带会造成内圈分层');
+    // PATH B 的底部体积阴影渐变（vertCoord * 0.04）与 ambientDarken 在
+    // clear 模式下才会被 (1 - isClear) 归零；否则栏内会有 #fafcf8 / #f9fbf7
+    // 这种上下 1 个色阶的分层。
+    expect(w.settings?.bodyMode, GlassBodyMode.clear,
+        reason: 'clear 才关得掉底部渐变阴影');
+    // 外壳的 Stack 里只应有玻璃容器 + 内容 Row，不应再出现 CustomPaint。
+    final paints = find.descendant(
+      of: find.byType(HomeBottomBar),
+      matching: find.byType(CustomPaint),
+    );
+    expect(paints, findsNothing, reason: '不要再自绘外壳描边');
+  });
+
   test('槽位下标按项数均分', () {
     expect(HomeBottomBar.slotFor(0, 3), 0.0);
     expect(HomeBottomBar.slotFor(2, 3), 2.0);

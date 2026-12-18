@@ -18,6 +18,7 @@ VoidCallback showAppToast(
   required String message,
   GlassToastType type = GlassToastType.success,
   Duration? duration,
+  GlassToastAction? action,
 }) {
   final scheme = Theme.of(context).colorScheme;
   final (IconData icon, Color color) = switch (type) {
@@ -47,6 +48,12 @@ VoidCallback showAppToast(
     // 底部 dock 栏占位：toast 落在 dock 上方，不再遮挡导航/状态胶囊。
     bottomOffset: HomeBottomBar.railSpace - 16,
     // 出错的信息需要多看两眼；成功/信息 2 秒足够。
-    duration: duration ?? Duration(seconds: type == GlassToastType.error ? 3 : 2),
+    // 带动作（如「撤销」）的提示要留够点击时间。
+    duration:
+        duration ??
+        Duration(
+          seconds: action != null ? 6 : (type == GlassToastType.error ? 3 : 2),
+        ),
+    action: action,
   );
 }

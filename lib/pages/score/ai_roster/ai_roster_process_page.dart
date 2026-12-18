@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../../../models/ai_selection_rule.dart';
 import '../../../models/student.dart';
@@ -544,39 +545,37 @@ class _AiRosterProcessPageState extends State<AiRosterProcessPage> {
   }
 
   Future<void> _reject() async {
-    final action = await showDialog<String>(
+    final action = await GlassDialog.show<String>(
       context: context,
-      builder: (ctx) => SimpleDialog(
-        title: const Text('不采用这次结果'),
+      title: '不采用这次结果',
+      maxWidth: 460,
+      barrierDismissible: true,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(ctx, 'give_up'),
-            child: const Padding(
-              padding: EdgeInsets.symmetric(vertical: 8),
-              child: Row(
-                children: [
-                  Icon(Icons.exit_to_app, size: 20),
-                  SizedBox(width: 10),
-                  Expanded(child: Text('放弃本次 AI 识别，返回评分页手动选择')),
-                ],
-              ),
-            ),
+          _RejectOption(
+            icon: Icons.exit_to_app,
+            label: '放弃本次 AI 识别，返回评分页手动选择',
+            onTap: () =>
+                Navigator.of(context, rootNavigator: true).pop('give_up'),
           ),
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(ctx, 'refine'),
-            child: const Padding(
-              padding: EdgeInsets.symmetric(vertical: 8),
-              child: Row(
-                children: [
-                  Icon(Icons.edit_note, size: 20),
-                  SizedBox(width: 10),
-                  Expanded(child: Text('提出进一步要求，让 AI 重新识别')),
-                ],
-              ),
-            ),
+          const SizedBox(height: 8),
+          _RejectOption(
+            icon: Icons.edit_note,
+            label: '提出进一步要求，让 AI 重新识别',
+            onTap: () =>
+                Navigator.of(context, rootNavigator: true).pop('refine'),
           ),
         ],
       ),
+      actions: [
+        GlassDialogAction(
+          label: '取消',
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(),
+        ),
+      ],
     );
     if (!mounted) return;
     if (action == 'give_up') {
@@ -588,32 +587,68 @@ class _AiRosterProcessPageState extends State<AiRosterProcessPage> {
 
   Future<void> _showRefineDialog() async {
     _followUpController.clear();
-    final text = await showDialog<String>(
+    final text = await GlassDialog.show<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('提出进一步要求'),
-        content: GlassTextAreaInput(
-          controller: _followUpController,
-          minLines: 4,
-          maxLines: 4,
-          autofocus: true,
-          hint: '例如：只选第 2 列的标记；三角也算选中；忽略第一行标题',
-        ),
-        actions: [
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          GlassActionButton(
-            onPressed: () =>
-                Navigator.pop(ctx, _followUpController.text.trim()),
-            variant: GlassActionVariant.prominent,
-            child: const Text('重新识别'),
-          ),
-        ],
+      title: '提出进一步要求',
+      maxWidth: 460,
+      barrierDismissible: true,
+      content: GlassTextAreaInput(
+        controller: _followUpController,
+        minLines: 4,
+        maxLines: 4,
+        autofocus: true,
+        hint: '例如：只选第 2 列的标记；三角也算选中；忽略第一行标题',
       ),
+      actions: [
+        GlassDialogAction(
+          label: '取消',
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(),
+        ),
+        GlassDialogAction(
+          label: '重新识别',
+          isPrimary: true,
+          onPressed: () => Navigator.of(context, rootNavigator: true)
+              .pop(_followUpController.text.trim()),
+        ),
+      ],
     );
     if (!mounted || text == null || text.isEmpty) return;
     await _start(followUp: text);
+  }
+}
+
+/// 「不采用这次结果」玻璃弹窗里的一个选项行。
+class _RejectOption extends StatelessWidget {
+  const _RejectOption({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+          child: Row(
+            children: [
+              Icon(icon, size: 20, color: scheme.primary),
+              const SizedBox(width: 10),
+              Expanded(child: Text(label)),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }

@@ -294,14 +294,35 @@ class RecordActions {
     Map<String, dynamic> r,
   ) async {
     final scoreProvider = context.read<ScoreProvider>();
-    final result = await showDialog<_EditRecordResult>(
+    final formKey = GlobalKey<_EditRecordFormState>();
+    final result = await GlassDialog.show<_EditRecordResult>(
       context: context,
-      builder: (_) => _EditRecordDialog(
+      title: '编辑记录',
+      maxWidth: 420,
+      barrierDismissible: true,
+      content: _EditRecordForm(
+        key: formKey,
         currentScore: (r['score'] as num).toDouble(),
         currentReason: (r['reason'] as String? ?? ''),
         currentItemId: r['score_item_id'] as int?,
         currentCustom: (r['custom_name'] as String? ?? ''),
       ),
+      actions: [
+        GlassDialogAction(
+          label: '取消',
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(),
+        ),
+        GlassDialogAction(
+          label: '保存',
+          isPrimary: true,
+          onPressed: () {
+            final submitted = formKey.currentState?.submit();
+            if (submitted == null) return;
+            Navigator.of(context, rootNavigator: true).pop(submitted);
+          },
+        ),
+      ],
     );
     if (result == null || !context.mounted) return false;
 
@@ -333,21 +354,22 @@ class RecordActions {
     final provider = context.read<ScoreProvider>();
     final logs = await provider.getRecordLogs(r['id'] as int);
     if (!context.mounted) return;
-    await showDialog<void>(
+    final name = r['target_name'] as String? ?? '(未知)';
+    final number = r['target_student_number'] as String? ?? '';
+    await GlassDialog.show<void>(
       context: context,
-      builder: (_) => _RecordHistoryDialog(
-        // 姓名#学号（学号灰色） + 「的修改记录」
-        title: TextSpan(
-          children: [
-            StudentDisplay.span(
-              name: r['target_name'] as String? ?? '(未知)',
-              studentNumber: r['target_student_number'] as String? ?? '',
-            ),
-            const TextSpan(text: ' 的修改记录'),
-          ],
+      title: number.isEmpty ? '$name 的修改记录' : '$name#$number 的修改记录',
+      maxWidth: 520,
+      barrierDismissible: true,
+      content: _RecordHistoryList(logs: logs),
+      actions: [
+        GlassDialogAction(
+          label: '关闭',
+          isPrimary: true,
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(),
         ),
-        logs: logs,
-      ),
+      ],
     );
   }
 
@@ -361,36 +383,81 @@ class RecordActions {
     if (targets.isEmpty) return false;
     final ids = targets.map((r) => r['id'] as int).toList();
     final isSingle = targets.length == 1;
-    final confirmed = await showDialog<bool>(
+    // 删除实际是「移入回收站，保留 7 天可恢复」，文案必须如实说明；
+    // 成功后 toast 带「撤销」，直接按本次归档 id 恢复，不用去翻回收站。
+    final confirmed = await GlassDialog.show<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(isSingle ? '确认删除' : '批量删除'),
-        content: Text(
-          isSingle
-              ? '确定删除这条评分记录吗？此操作不可撤销。'
-              : '确定删除选中的 ${targets.length} 条评分记录吗？此操作不可撤销。',
+      title: isSingle ? '确认删除' : '批量删除',
+      message: isSingle
+          ? '这条评分记录将被移入回收站，可在 7 天内从回收站恢复。'
+          : '选中的 ${targets.length} 条评分记录将被移入回收站，可在 7 天内从回收站恢复。',
+      barrierDismissible: true,
+      actions: [
+        GlassDialogAction(
+          label: '取消',
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(false),
         ),
-        actions: [
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            variant: GlassActionVariant.prominent,
-            tintColor: Colors.red.withValues(alpha: 0.55),
-            foregroundColor: Colors.white,
-            child: const Text('删除'),
-          ),
-        ],
-      ),
+        GlassDialogAction(
+          label: '删除',
+          isPrimary: true,
+          isDestructive: true,
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(true),
+        ),
+      ],
     );
     if (confirmed != true || !context.mounted) return false;
-    await context.read<ScoreProvider>().deleteScoreRecords(ids);
+    final archiveIds = await context
+        .read<ScoreProvider>()
+        .deleteScoreRecords(ids);
     if (!context.mounted) return false;
     onDeleted?.call(ids);
-    showAppToast(context, message: '已删除 ${targets.length} 条评分记录');
+    final messengerContext = context;
+    showAppToast(
+      context,
+      message: '已删除 ${targets.length} 条评分记录，已移入回收站',
+      action: archiveIds.isEmpty
+          ? null
+          : GlassToastAction(
+              label: '撤销',
+              onPressed: () => _undoDelete(messengerContext, archiveIds),
+            ),
+    );
     return true;
+  }
+
+  /// 撤销一次删除：按归档 id 把记录恢复回 score_records（保留原主键与 uid）。
+  static Future<void> _undoDelete(
+    BuildContext context,
+    List<int> archiveIds,
+  ) async {
+    if (!context.mounted) return;
+    final provider = context.read<ScoreProvider>();
+    var restored = 0;
+    try {
+      for (final archiveId in archiveIds) {
+        restored += await provider.restoreRecordFromArchive(archiveId);
+      }
+    } catch (_) {
+      if (!context.mounted) return;
+      showAppToast(
+        context,
+        message: '撤销失败，请到回收站手动恢复',
+        type: GlassToastType.error,
+      );
+      return;
+    }
+    if (!context.mounted) return;
+    if (restored > 0) {
+      showAppToast(context, message: '已恢复 $restored 条评分记录');
+    } else {
+      showAppToast(
+        context,
+        message: '恢复失败：对应学生或小组可能已被删除',
+        type: GlassToastType.warning,
+      );
+    }
   }
 }
 
@@ -409,14 +476,16 @@ class _EditRecordResult {
   });
 }
 
-/// 编辑单条评分记录（分值/变动原因/评分项关联）对话框。
-class _EditRecordDialog extends StatefulWidget {
+/// 编辑单条评分记录（分值/变动原因/评分项关联）的表单内容。
+/// 外壳与动作按钮由 [GlassDialog.show] 提供；本组件只管表单与校验。
+class _EditRecordForm extends StatefulWidget {
   final double currentScore;
   final String currentReason;
   final int? currentItemId;
   final String currentCustom;
 
-  const _EditRecordDialog({
+  const _EditRecordForm({
+    super.key,
     required this.currentScore,
     required this.currentReason,
     this.currentItemId,
@@ -424,10 +493,10 @@ class _EditRecordDialog extends StatefulWidget {
   });
 
   @override
-  State<_EditRecordDialog> createState() => _EditRecordDialogState();
+  State<_EditRecordForm> createState() => _EditRecordFormState();
 }
 
-class _EditRecordDialogState extends State<_EditRecordDialog> {
+class _EditRecordFormState extends State<_EditRecordForm> {
   late final TextEditingController _scoreController;
   late final TextEditingController _reasonController;
   late final TextEditingController _customController;
@@ -453,24 +522,22 @@ class _EditRecordDialogState extends State<_EditRecordDialog> {
     super.dispose();
   }
 
-  void _save() {
+  /// 校验并返回结果；校验失败返回 null 并在表单内显示错误。
+  _EditRecordResult? submit() {
     final score = double.tryParse(_scoreController.text.trim());
     if (score == null) {
       setState(() => _error = '请输入有效的分值（可含负号与小数，如 0.5 或 -1）');
-      return;
+      return null;
     }
     if (!context.read<ScoreProvider>().isScoreAllowed(score)) {
       setState(() => _error = '分值不在当前允许范围内，无法保存');
-      return;
+      return null;
     }
-    Navigator.pop(
-      context,
-      _EditRecordResult(
-        score: score,
-        scoreItemId: _chosenItemId,
-        customName: _customController.text.trim(),
-        reason: _reasonController.text.trim(),
-      ),
+    return _EditRecordResult(
+      score: score,
+      scoreItemId: _chosenItemId,
+      customName: _customController.text.trim(),
+      reason: _reasonController.text.trim(),
     );
   }
 
@@ -478,10 +545,7 @@ class _EditRecordDialogState extends State<_EditRecordDialog> {
   Widget build(BuildContext context) {
     final items = context.read<ScoreItemProvider>().items;
     final isCustom = _chosenItemId == null;
-    return AlertDialog(
-      title: const Text('编辑记录'),
-      content: SingleChildScrollView(
-        child: Column(
+    return Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -561,30 +625,15 @@ class _EditRecordDialogState extends State<_EditRecordDialog> {
               hint: '请输入具体变动原因（可选）',
             ),
           ],
-        ),
-      ),
-      actions: [
-        GlassActionButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('取消'),
-        ),
-        GlassActionButton(
-          onPressed: _save,
-          variant: GlassActionVariant.prominent,
-          child: const Text('保存'),
-        ),
-      ],
     );
   }
 }
 
-/// 查看单条评分记录的修改记录对话框。
-class _RecordHistoryDialog extends StatelessWidget {
-  /// 标题（富文本：姓名#学号，学号为灰色）
-  final InlineSpan title;
+/// 修改记录列表（玻璃弹窗外壳内的滚动内容）。
+class _RecordHistoryList extends StatelessWidget {
   final List<Map<String, dynamic>> logs;
 
-  const _RecordHistoryDialog({required this.title, required this.logs});
+  const _RecordHistoryList({required this.logs});
 
   String _fmtTime(String iso) {
     if (iso.length < 19) return iso;
@@ -593,11 +642,9 @@ class _RecordHistoryDialog extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return AlertDialog(
-      title: Text.rich(title),
-      content: SizedBox(
+    return SizedBox(
         width: 460,
-        height: 420,
+        height: 380,
         child: logs.isEmpty
             ? const Center(child: Text('暂无修改记录'))
             : ListView.builder(
@@ -632,32 +679,40 @@ class _RecordHistoryDialog extends StatelessWidget {
                   final subtitle = content.isNotEmpty
                       ? '$content\n${_fmtTime(time)}'
                       : _fmtTime(time);
-                  return ListTile(
-                    leading: Icon(icon, color: color),
-                    title: Text(
-                      label,
-                      style: TextStyle(
-                        fontWeight: FontWeight.w600,
-                        color: color,
-                        fontSize: 13,
-                      ),
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(icon, color: color, size: 20),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                label,
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  color: color,
+                                  fontSize: 13,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                subtitle,
+                                maxLines: 3,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                     ),
-                    subtitle: Text(
-                      subtitle,
-                      maxLines: 3,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    dense: true,
                   );
                 },
               ),
-      ),
-      actions: [
-        GlassActionButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('关闭'),
-        ),
-      ],
     );
   }
 }

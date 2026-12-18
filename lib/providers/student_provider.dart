@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
-    show GlassToastType;
+    show GlassToastType, GlassDialog, GlassDialogAction;
 import 'package:provider/provider.dart';
 import '../models/student.dart';
 import '../models/group.dart';
@@ -8,7 +8,6 @@ import '../database/database_helper.dart';
 import '../services/backup_service.dart';
 import '../services/import_service.dart';
 import '../providers/group_provider.dart';
-import '../widgets/glass_buttons.dart';
 import '../widgets/app_message.dart';
 import '../widgets/glass_controls.dart';
 import '../widgets/loading_state.dart';
@@ -268,19 +267,19 @@ class StudentProvider extends ChangeNotifier {
 
     // 如果没有实际分组，提示用户先创建分组
     if (realGroups.isEmpty) {
-      await showDialog(
+      await GlassDialog.show<void>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('提示'),
-          content: const Text('暂无小组，请先在设置中创建小组。'),
-          actions: [
-            GlassActionButton(
-              onPressed: () => Navigator.pop(ctx),
-              variant: GlassActionVariant.prominent,
-              child: const Text('确定'),
-            ),
-          ],
-        ),
+        title: '提示',
+        message: '暂无小组，请先在设置中创建小组。',
+        barrierDismissible: true,
+        actions: [
+          GlassDialogAction(
+            label: '确定',
+            isPrimary: true,
+            onPressed: () =>
+                Navigator.of(context, rootNavigator: true).pop(),
+          ),
+        ],
       );
       return;
     }
@@ -294,97 +293,87 @@ class StudentProvider extends ChangeNotifier {
         .toList();
 
     // 显示多选学生列表的预览
-    await showDialog(
+    await GlassDialog.show<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setState) => AlertDialog(
-          title: const Text('批量添加到小组'),
-          content: SizedBox(
-            width: 450,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '已选择 ${students.length} 名学生：',
-                  style: const TextStyle(fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 8),
-                SizedBox(
-                  height: 200,
-                  child: ListView(
-                    children: students.map((s) {
-                      return ListTile(
-                        dense: true,
-                        // 姓名#学号（学号灰色）
-                        title: StudentNameText(
-                          name: s.name,
-                          studentNumber: s.studentNumber,
-                        ),
-                      );
-                    }).toList(),
-                  ),
-                ),
-                const SizedBox(height: 16),
-                const Text('选择目标小组：'),
-                const SizedBox(height: 8),
-                GlassDropdownField<int?>(
-                  initialValue: selectedGroupId,
-                  decoration: const InputDecoration(
-                    border: OutlineInputBorder(),
-                    contentPadding: EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 8,
+      title: '批量添加到小组',
+      maxWidth: 460,
+      barrierDismissible: true,
+      content: StatefulBuilder(
+        builder: (ctx, setState) => Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '已选择 ${students.length} 名学生：',
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 8),
+            SizedBox(
+              height: 200,
+              child: ListView(
+                children: students.map((s) {
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    // 姓名#学号（学号灰色）
+                    child: StudentNameText(
+                      name: s.name,
+                      studentNumber: s.studentNumber,
                     ),
-                  ),
-                  items: dropdownItems,
-                  onChanged: (v) {
-                    setState(() {
-                      selectedGroupId = v;
-                    });
-                  },
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            GlassActionButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('取消'),
-            ),
-            GlassActionButton(
-              variant: GlassActionVariant.prominent,
-              onPressed: () {
-                final studentProvider = context.read<StudentProvider>();
-                final groupName = getGroupName(selectedGroupId);
-
-                // 获取学生ID列表
-                final studentIds = students.map((s) => s.id!).toList();
-
-                Navigator.pop(ctx); // 关闭对话框
-
-                // 执行批量更新
-                studentProvider.batchUpdateStudentsGroup(
-                  studentIds: studentIds,
-                  groupId: selectedGroupId,
-                );
-
-                // 显示成功消息
-                if (context.mounted) {
-                  showAppToast(
-                    context,
-                    message: '已成功将 ${students.length} 名学生移动到"$groupName"',
                   );
-                }
+                }).toList(),
+              ),
+            ),
+            const SizedBox(height: 16),
+            const Text('选择目标小组：'),
+            const SizedBox(height: 8),
+            GlassDropdownField<int?>(
+              initialValue: selectedGroupId,
+              decoration: const InputDecoration(
+                border: OutlineInputBorder(),
+                contentPadding: EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 8,
+                ),
+              ),
+              items: dropdownItems,
+              onChanged: (v) {
+                setState(() {
+                  selectedGroupId = v;
+                });
               },
-              child: const Text('确认'),
             ),
           ],
         ),
       ),
+      actions: [
+        GlassDialogAction(
+          label: '取消',
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(),
+        ),
+        GlassDialogAction(
+          label: '确认',
+          isPrimary: true,
+          onPressed: () {
+            final studentProvider = context.read<StudentProvider>();
+            final groupName = getGroupName(selectedGroupId);
+            final studentIds = students.map((s) => s.id!).toList();
+            Navigator.of(context, rootNavigator: true).pop();
+            studentProvider.batchUpdateStudentsGroup(
+              studentIds: studentIds,
+              groupId: selectedGroupId,
+            );
+            if (context.mounted) {
+              showAppToast(
+                context,
+                message: '已成功将 ${students.length} 名学生移动到"$groupName"',
+              );
+            }
+          },
+        ),
+      ],
     );
   }
-
   /// 显示导入对话框
   static Future<void> showImportDialog(BuildContext context) async {
     final List<String> errorLogs = [];
@@ -415,83 +404,85 @@ class StudentProvider extends ChangeNotifier {
     // 显示预览对话框
     if (context.mounted) {
       bool overwriteMode = false;
-      final importedCount = await showDialog<int>(
+      final importedCount = await GlassDialog.show<int>(
         context: context,
-        builder: (ctx) => StatefulBuilder(
-          builder: (ctx, setDialogState) => AlertDialog(
-            title: const Text('导入学生预览'),
-            content: SizedBox(
-              width: 450,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('共找到 ${students.length} 条学生数据'),
-                  const SizedBox(height: 16),
-                  const Text(
-                    '预览（前10条）：',
-                    style: TextStyle(fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 8),
-                  SizedBox(
-                    height: 300,
-                    child: ListView(
-                      children: students.take(10).map((s) {
-                        return Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 2),
-                          // 姓名#学号（学号灰色），后接所属小组
-                          child: Text.rich(
-                            TextSpan(
-                              children: [
-                                StudentDisplay.span(
-                                  name: s.name,
-                                  studentNumber: s.studentNumber ?? '',
-                                ),
-                                if (s.groupName != null &&
-                                    s.groupName!.isNotEmpty)
-                                  TextSpan(text: '，小组: ${s.groupName}'),
-                              ],
-                            ),
+        title: '导入学生预览',
+        maxWidth: 480,
+        barrierDismissible: true,
+        content: StatefulBuilder(
+          builder: (ctx, setDialogState) => Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('共找到 ${students.length} 条学生数据'),
+              const SizedBox(height: 12),
+              const Text(
+                '预览（前10条）：',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 8),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 260),
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: students.take(10).map((s) {
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        // 姓名#学号（学号灰色），后接所属小组
+                        child: Text.rich(
+                          TextSpan(
+                            children: [
+                              StudentDisplay.span(
+                                name: s.name,
+                                studentNumber: s.studentNumber ?? '',
+                              ),
+                              if (s.groupName != null &&
+                                  s.groupName!.isNotEmpty)
+                                TextSpan(text: '，小组: ${s.groupName}'),
+                            ],
                           ),
-                        );
-                      }).toList(),
-                    ),
+                        ),
+                      );
+                    }).toList(),
                   ),
-                  if (students.length > 10)
-                    Text('... 还有 ${students.length - 10} 条'),
-                  const SizedBox(height: 16),
-                  GlassCheckboxTile(
-                    title: const Text('覆盖导入（清空现有数据后导入）'),
-                    subtitle: const Text(
-                      '警告：将删除所有学生、分组和分数记录',
-                      style: TextStyle(color: Colors.red),
-                    ),
-                    value: overwriteMode,
-                    onChanged: (v) {
-                      setDialogState(() {
-                        overwriteMode = v;
-                      });
-                    },
-                    dense: true,
-                  ),
-                ],
+                ),
               ),
-            ),
-            actions: [
-              GlassActionButton(
-                onPressed: () => Navigator.pop(ctx, 0), // 取消
-                child: const Text('取消'),
-              ),
-              GlassActionButton(
-                variant: GlassActionVariant.prominent,
-                onPressed: () => Navigator.pop(ctx, overwriteMode ? -1 : 1),
-                child: Text(overwriteMode ? '确认覆盖导入' : '确认导入'),
+              if (students.length > 10)
+                Text('... 还有 ${students.length - 10} 条'),
+              const SizedBox(height: 12),
+              GlassCheckboxTile(
+                title: const Text('覆盖导入（清空现有数据后导入）'),
+                subtitle: const Text(
+                  '警告：将删除所有学生、分组和分数记录',
+                  style: TextStyle(color: Colors.red),
+                ),
+                value: overwriteMode,
+                onChanged: (v) {
+                  setDialogState(() {
+                    overwriteMode = v;
+                  });
+                },
+                dense: true,
               ),
             ],
           ),
         ),
+        actions: [
+          GlassDialogAction(
+            label: '取消',
+            onPressed: () =>
+                Navigator.of(context, rootNavigator: true).pop(0),
+          ),
+          GlassDialogAction(
+            label: overwriteMode ? '确认覆盖导入' : '确认导入',
+            isPrimary: true,
+            isDestructive: overwriteMode,
+            onPressed: () => Navigator.of(context, rootNavigator: true)
+                .pop(overwriteMode ? -1 : 1),
+          ),
+        ],
       );
-
       if (importedCount == 0) return; // 用户取消
 
       // 执行导入。整批写入（覆盖模式还要清库 + 强制备份）在数据多时明显耗时，

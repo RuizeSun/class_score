@@ -2,19 +2,19 @@
 
 ## 元信息
 
-- last_verified：2026-12-15，**1.7.6 已发版**（commit 见 `build: 1.7.6`）。当前工作区含未提交的自动更新安装器修复（见「自动更新安装器」）。1.7.5 内容：①主导航改为底部合并液态玻璃胶囊（`home_bottom_bar.dart`、`bar_icon_action.dart`、`home_nav_item.dart`）；②各 Tab 顶部留白统一 `appPageTopPadding = 28`（`lib/theme/app_theme.dart`）；③设置页选择行的菜单变形源改为行尾 0×0 锚点（`lib/pages/settings/settings_glass.dart` 的 `SettingsChoiceRow`）。
-- 测试基线：`flutter test` **505 passed / 1 skipped**；`flutter analyze` 0 error。
+- last_verified：2026-12-18，**1.7.7 已发版**（commit `b2baf11`，pubspec 1.7.7+33，库版本 13）。当前工作区含未提交的 2026-12-18 改动（见「2026-12-18 三项清理」）。
+- 测试基线：`flutter test` **500 passed / 1 skipped**；`flutter analyze` 0 error。
 
 ## 主导航（底部合并胶囊栏）
 
 - 形制：`[☁] [主页 评分 查询] [🔑|🔒]` 三块 Expanded 等分，导航居中、两侧结构性相等；左侧只放同步状态，右侧是 USB 密钥（仅已解锁）+ 唯一的锁按钮。
 - 它是**浮层**：HomePage 用 Stack + Positioned(bottom:0)，内容加 `railSpace = 88` 内边距——玻璃背后必须有内容可折射，否则是块白板。
-- 参数：GlassContainer 胶囊（radius 28 = 高/2，高 56，inset 16，0xE6FFFFFF + 2% 主色，frost 18/0.62，blur 8，rimShade 0.30 + `_BarHairline` 双笔描边，阴影沿用 ios26 预设单层）。选中胶囊 76×34（superellipse r17，主色 20%，无透镜）。导航项图标+文字**横排**（icon 20 + gap 5 + text 12）。
+- 参数：GlassContainer 胶囊（radius 28 = 高/2，高 56，inset 16，0xE6FFFFFF + 2% 主色，frost 18/0.62，blur 8，rimShade 0、rimLight 1、edgeAbsorption 0、bodyMode clear，阴影沿用 ios26 预设单层）。**禁止再叠 `_BarHairline` 自绘描边**：它与着色器轮廓错开会分层；Standard 档 `bottomDarken`/ambientDarken 会造成栏内上下不同色，clear 可关闭。选中胶囊 76×34（superellipse r17，主色 20%，无透镜）。导航项图标+文字**横排**（icon 20 + gap 5 + text 12）。
 - 拖动跟手：**必须用库的 `teleportEpoch`**，不能靠 `VelocitySpringBuilder` 的 animateTo——拖动中每帧目标都在变，弹簧永远追不上（表现为胶囊一格不动、松手瞬跳）。`active`（按住/拖动）与 `dragging`（真正拖动）拆成两个参数，瞬时定位只在 dragging 时启用，否则点击切换没有滑过动画。
 - 越界弹性用 `OffsetResistanceExtension.withResistance`（resistance .01，GlassTabBar 内部同款）；**禁止自造 sqrt 公式**（曾双重重取反：向左拖胶囊向右跑、松手选错项）。槽位映射：界内线性，越界走库阻尼曲线。
 - 轨道 Stack 显式 `clipBehavior: Clip.none`，否则橡皮筋过冲的胶囊被平直切断。
 - 锁只有一枚 `LockToggleAction`（`bar_icon_action.dart`），状态与动作二合一：闭锁红=已锁定点击解锁，开锁绿=已解锁点击上锁；不要再加第二枚状态锁。文字交给 tooltip。
-- 测试 `test/home_bottom_bar_test.dart`（14 条）。旧侧栏 `home_nav_rail.dart` 仍保留未启用（开关 `_useMergedBottomBar = true`），**定稿后应连同 `test/home_nav_rail_test.dart` 一起删**。
+- 测试 `test/home_bottom_bar_test.dart`（16 条）。旧侧栏 `home_nav_rail.dart` 与 `_useMergedBottomBar` 开关已于 2026-12-18 连同 `test/home_nav_rail_test.dart` 一起删除。
 
 ## 设置页选择行（SettingsChoiceRow）
 
@@ -45,13 +45,19 @@
 - 两个坑：①**不要改成固定 `runs-on: windows-2024`**（镜像会退役，问题原样回来）；②**写 shim 时不能用 PowerShell heredoc `@'…'@`**——heredoc 内容从第 1 列开始，会把 YAML 块标量撑坏导致 workflow 解析失败；必须用字符串数组逐行拼再 `-join`。
 - 发版被这一步打断时，tag 与 Release 都没生成，改完 CI 后用 `git commit --allow-empty -m 'build: x.y.z'` 重新触发即可（pubspec 不用再动）。
 
-## 自动更新安装器（2026-12-15 修复，未发版）
+## 自动更新安装器（2026-12-15 修复，已随 1.7.7 发版）
 
 - 一体机安装目录是 `D:\Release`，里面还混着中国教育教室软件的 WebView2 缓存（`Program Files\ChinaEdu\SmartClassroom\...\component_crx_cache\...`，路径 >260 字符）。旧脚本快照时递归复制整个 AppDir，Copy-Item 报「未能找到路径…的一部分」，更新在快照阶段就失败回滚。**快照/复制/回滚一律按 release.zip 的 payload 清单（`$script:payloadFiles` / `oldFiles` / `newFiles`）逐文件进行，禁止再递归遍历整个 AppDir。**
 - 用户数据（`data\score.db*`、`data\backups\*`、`backups\*`）永不被快照、复制或回滚删除：`Test-UserDataPath` 在 payload 清单阶段跳过并写 `PAYLOAD_SKIP_USERDATA`。回滚只还原旧文件（`oldFiles`），并删除新版本新增的文件（`newFiles`）。
 - **TargetVersion 必须是新版本号**：`update_dialog.dart` 传 `targetVersion: update.latestVersion` 给 `installUpdate`（必填）。之前误用 `PackageInfo.fromPlatform()`（当前运行的旧版），1.7.5→1.7.6 会传 `target=1.7.5+31`，新 exe 复制完必然版本不匹配回滚。
 - 守卫 `test/update_helper_script_test.dart`（15 条）。2026-12-15 用真实脚本 + stub exe 实测：正常前滚、新版秒退回滚（恢复 5 个旧文件 + 删除 2 个新增文件）、版本不匹配回滚均通过；无关深路径目录完好、score.db 未被覆盖。
 - **已装 1.7.5/1.7.6 的一体机仍带着旧更新器**：必须手动把新版 release.zip 解压覆盖到 `D:\Release`（保留 `data\`）一次，修复才会生效。
+
+## 2026-12-18 三项清理（未提交未发版）
+
+- **删除废弃侧栏**：`lib/pages/core/home_nav_rail.dart`、`test/home_nav_rail_test.dart` 与 `home_page.dart` 里的 `_useMergedBottomBar` 开关/旧布局分支已删，主导航只剩底部合并胶囊。
+- **删除记录文案 + 撤销**：`score_record_tile.dart` 的删除确认改为 `GlassDialog`，文案如实写「移入回收站，7 天内可恢复」；`ScoreProvider.deleteScoreRecords` 返回本次新归档的回收站 id，成功后 `showAppToast(action: GlassToastAction('撤销'))` 按 id 调 `restoreRecordFromArchive` 恢复。`showAppToast` 新增可选 `action`，带动作时默认展示 6 秒。守卫 `test/delete_undo_test.dart`（2 条）。
+- **全站弹窗玻璃化**：设置页之外残留的 `AlertDialog`/`SimpleDialog`/`showDialog` 已全部迁到 `GlassDialog.show`（评分确认/切周期、记录编辑/修改历史/删除、补充原因、分值冲突、回收站、AI 选学生两个弹窗、批量加小组/导入预览），回收站改用 `showGlassPanel`。全库除 `settings_glass.dart` 的 `showGlassPanel` 外壳外已无 `showDialog`/`AlertDialog`/`SimpleDialog`。
 
 ## 发版要点（不变）
 

@@ -1,7 +1,7 @@
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart'
-    show GlassSwitch;
+    show GlassSwitch, GlassDialog, GlassDialogAction;
 import 'package:provider/provider.dart';
 import '../../models/score_item.dart';
 import '../../providers/group_provider.dart';
@@ -153,25 +153,24 @@ class _ScoreInputPageState extends State<ScoreInputPage>
   }
 
   Future<void> _switchToNextPeriod() async {
-    final confirmed = await showDialog<bool>(
+    final confirmed = await GlassDialog.show<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('切换到下一周期'),
-        content: const Text(
-          '即将切换到下一评分周期，当前周期的评分记录将保留，但下一周期的评分记录将被清空。\n\n确认切换吗？',
+      title: '切换到下一周期',
+      message: '即将切换到下一评分周期，当前周期的评分记录将保留，但下一周期的评分记录将被清空。\n\n确认切换吗？',
+      barrierDismissible: true,
+      actions: [
+        GlassDialogAction(
+          label: '取消',
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(false),
         ),
-        actions: [
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            variant: GlassActionVariant.prominent,
-            child: const Text('确认切换'),
-          ),
-        ],
-      ),
+        GlassDialogAction(
+          label: '确认切换',
+          isPrimary: true,
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(true),
+        ),
+      ],
     );
 
     if (confirmed == true) {
@@ -337,47 +336,60 @@ class _ScoreInputPageState extends State<ScoreInputPage>
         .toList();
 
     // 确认对话框
-    final confirmed = await showDialog<bool>(
+    final confirmed = await GlassDialog.show<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('确认评分'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('即将为以下 ${selectedStudents.length} 名学生评分：'),
-            const SizedBox(height: 8),
-            ...selectedStudents.map(
-              (s) => Padding(
-                padding: const EdgeInsets.symmetric(vertical: 2),
-                // 姓名#学号（学号灰色）
-                child: StudentNameText(
-                  name: s.name,
-                  studentNumber: s.studentNumber,
-                ),
+      title: '确认评分',
+      maxWidth: 420,
+      barrierDismissible: true,
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('即将为以下 ${selectedStudents.length} 名学生评分：'),
+          const SizedBox(height: 8),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 200),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  ...selectedStudents.map(
+                    (s) => Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 2),
+                      // 姓名#学号（学号灰色）
+                      child: StudentNameText(
+                        name: s.name,
+                        studentNumber: s.studentNumber,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
-            const Divider(),
-            Text('分值：$score'),
-            Text(
-              _quickMode
-                  ? '来源：快速评分（原因可在记录管理中补充）'
-                  : '原因：${_reasonController.text.trim().isEmpty ? '（无）' : _reasonController.text.trim()}',
-            ),
-          ],
-        ),
-        actions: [
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
           ),
-          GlassActionButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            variant: GlassActionVariant.prominent,
-            child: const Text('确认提交'),
+          const SizedBox(height: 8),
+          Text('分值：$score'),
+          Text(
+            _quickMode
+                ? '来源：快速评分（原因可在记录管理中补充）'
+                : '原因：${_reasonController.text.trim().isEmpty ? '（无）' : _reasonController.text.trim()}',
           ),
         ],
       ),
+      actions: [
+        GlassDialogAction(
+          label: '取消',
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(false),
+        ),
+        GlassDialogAction(
+          label: '确认提交',
+          isPrimary: true,
+          onPressed: () =>
+              Navigator.of(context, rootNavigator: true).pop(true),
+        ),
+      ],
     );
     if (confirmed != true) return;
 

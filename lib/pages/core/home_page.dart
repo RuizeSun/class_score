@@ -18,22 +18,17 @@ import '../score/score_input_page.dart';
 import '../analysis/statistics_page.dart';
 import 'bar_icon_action.dart';
 import 'home_bottom_bar.dart';
-import 'home_nav_rail.dart';
-import 'home_status_bar.dart';
+import 'home_nav_item.dart';
 import 'sync_status_button.dart';
 import 'unlock_page.dart';
 import 'usb_key_page.dart';
 import '../settings/settings_hub_page.dart';
 import '../dashboard/dashboard_page.dart';
 
-/// 主界面导航布局：合并底部栏（导航 + 状态栏同一条胶囊）。
+/// 主界面导航布局：底部一条合并胶囊栏（导航 + 状态栏同一颗 HomeBottomBar）。
 ///
-/// 两种形态都保留在代码里，便于对比后再定稿：
-/// * 关闭 —— 左侧竖向玻璃栏（收起只有图标、悬停展开），顶部保留状态栏；
-/// * 开启 —— 导航与状态栏合并成底部一条玻璃胶囊（HomeBottomBar）。
-///
-/// 定稿后应当删掉另一套，而不是长期留一个开关。
-const bool _useMergedBottomBar = true;
+/// 2026-12-18：旧的左侧竖向导航（HomeNavRail）与 `_useMergedBottomBar` 开关已删；
+/// 不要再把导航改回侧栏/底部导航条。
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
@@ -247,7 +242,6 @@ class _HomePageState extends State<HomePage>
   Widget build(BuildContext context) {
     final auth = context.watch<AuthProvider>();
     final glassQuality = context.watch<PersonalizationProvider>().glassQuality;
-    final currentCourse = auth.currentCourseName;
     // 只在「配好同步」之后才显示状态栏图标：没配时那里不该有个点了没反应的按钮。
     //
     // 用单例自己的状态，**不**走 context.select<SyncService>：SyncService 没有
@@ -267,8 +261,6 @@ class _HomePageState extends State<HomePage>
 
     // 动态构建导航栏：未解锁时不显示设置tab。
     //
-    // 竖向放在左侧（理由见 HomeNavRail 类注释）：窗口固定 1280×800，
-    // 横向富余、竖向紧张；底部导航条既占掉 96px 高，又只在左边铺 480px 宽。
     final navItems = <HomeNavItem>[
       const HomeNavItem(
         icon: Icons.space_dashboard_outlined,
@@ -298,7 +290,6 @@ class _HomePageState extends State<HomePage>
         ? 0
         : _currentIndex;
 
-    if (_useMergedBottomBar) {
       // 左侧只放同步状态图标（未配置同步时整组为空）。
       //
       // 锁不再作为独立的「纯状态指示」放在左侧：用户定稿（2026-12-14）
@@ -369,55 +360,6 @@ class _HomePageState extends State<HomePage>
           ],
         ),
       );
-    }
-
-    return Scaffold(
-      body: Column(
-        children: [
-          // Combined status bar — 胶囊样式
-          HomeStatusBar(
-            key: _navBarKey,
-            isUnlocked: auth.isUnlocked,
-            currentCourseName: currentCourse,
-            onUnlock: _showUnlockPage,
-            onShowUsbKey: _showUsbKeyPage,
-            onLock: () => auth.lock(),
-            // 未配置对象存储时状态栏不出现同步图标。
-            showSyncButton: syncConfigured,
-          ),
-          // 左侧竖向导航 + 右侧内容（PageView 保留切换动画）。
-          //
-          // 用 Stack 而不是 Row：侧栏收起时只为内容让出固定 76pt，展开后的
-          // 面板更宽，是**浮在内容之上**的（见 HomeNavRail 类注释）。Row 会把
-          // 展开的宽度算进布局，页面跟着横移——那正是参考实现刻意避免的观感。
-          Expanded(
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: Padding(
-                    padding: const EdgeInsets.only(
-                      left: HomeNavRail.railSpace,
-                    ),
-                    child: _buildPageContent(),
-                  ),
-                ),
-                Positioned(
-                  left: 0,
-                  top: 0,
-                  bottom: 0,
-                  child: HomeNavRail(
-                    items: navItems,
-                    selectedIndex: effectiveIndex,
-                    onSelected: _switchTab,
-                    quality: glassQuality,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
   }
 
   Widget _buildPageContent() {

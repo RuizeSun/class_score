@@ -332,19 +332,32 @@ class ScoreProvider extends ChangeNotifier {
   }
 
   /// 批量删除评分记录：移入回收站（保留 7 天，可恢复），并清理过期回收站。
-  Future<void> deleteScoreRecords(List<int> ids) async {
-    if (ids.isEmpty) return;
+  /// 返回本次新产生的回收站条目 id（供「撤销」直接恢复；空表示没有归档任何记录）。
+  Future<List<int>> deleteScoreRecords(List<int> ids) async {
+    if (ids.isEmpty) return const [];
     // 移入回收站仍是「可能丢数据」的动作（7 天后永久清除）：先落快照再动手。
     await BackupService.instance.createBackup(force: true);
     await DatabaseHelper.instance.purgeExpiredArchives(
       now: DateTime.now(),
       retention: _archiveRetention,
     );
+    final deletedAt = DateTime.now().toIso8601String();
     await DatabaseHelper.instance.archiveScoreRecords(
       ids,
-      DateTime.now().toIso8601String(),
+      deletedAt,
     );
+    // 归档用同一个 deletedAt 时间戳；按它取回本批新条目，避免误抓旧的同 record_id 归档。
+    final archived = await DatabaseHelper.instance.getArchivedRecords();
+    final newArchiveIds = archived
+        .where(
+          (a) =>
+              a['deleted_at'] == deletedAt &&
+              ids.contains(a['record_id']),
+        )
+        .map((a) => a['id'] as int)
+        .toList();
     await _reloadAfterScoreMutation();
+    return newArchiveIds;
   }
 
   /// 批量补充/修改变动原因。
