@@ -763,14 +763,13 @@ class _RenderLightweightGlass extends RenderProxyBox
     return _cachedBlurFilter!;
   }
 
-  // Only force compositing when we actually push a BackdropFilterLayer
-  // (shader available AND blur > 0 AND not skipped by ancestor blur).
-  // In the fallback path (null shader or zero blur), we just draw a tinted
-  // rect — no compositing layer needed. Reduces layer tree depth on
-  // low-end devices where the framework overhead is the bottleneck.
+  // LOCAL PATCH (class_score 2026-12-20): 只要 shader 可用且没被祖先 blur
+  // 跳过就强制合成——blur = 0 时 paint() 也会 push 一个普通 ContainerLayer
+  // （见下方），所以这里不能再按 effectiveBlur > 0 收紧。null shader 的
+  // fallback 路径仍然不需要合成层。
   @override
   bool get alwaysNeedsCompositing =>
-      _shader != null && !_skipBlur && _settings.effectiveBlur > 0;
+      _shader != null && !_skipBlur;
 
   @override
   void paint(PaintingContext context, Offset offset) {
@@ -810,7 +809,22 @@ class _RenderLightweightGlass extends RenderProxyBox
         offset,
       );
     } else {
-      _paintGlassContent(context, offset);
+      // LOCAL PATCH (class_score 2026-12-20): blur = 0 时也 push 一个普通
+      // ContainerLayer，让 shader 在独立图层的 canvas 下绘制——与 blur > 0
+      // 的 BackdropFilterLayer 路径坐标行为一致。
+      //
+      // 直接在父级 canvas 上绘制时，祖先的 Transform.scale（例如按钮按压
+      // 放大 LiquidStretch）会进入 canvas.getTransform()，shader 的
+      // uOrigin / uScale 与裁剪、绘制区域不一致，按下时出现「外圈描边 +
+      // 主体」错开的旧问题（2026-11-24 曾因 blur 归零复现）。
+      //
+      // ContainerLayer 只建立图层边界，不做整窗背景拷贝 / 模糊，开销远小于
+      // BackdropFilterLayer；P1 把轻玻璃的 BackdropFilterLayer 去掉的收益保留。
+      context.pushLayer(
+        ContainerLayer(),
+        (context, offset) => _paintGlassContent(context, offset),
+        offset,
+      );
     }
   }
 

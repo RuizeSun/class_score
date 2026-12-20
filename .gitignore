@@ -64,3 +64,6 @@ sync_probe.json
 
 # 演示用的隔离实例（含临时数据库，勿入库）
 .tmp_demo/
+
+# 玻璃性能基线的本地测试产物（原始 CSV / 截图，由 tool/ 脚本在本地重新生成）
+/docs/glass_perf/

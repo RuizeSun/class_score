@@ -1248,10 +1248,24 @@ LiquidGlassSettings _withoutNativeMaterial(LiquidGlassSettings settings) {
     return settings;
   }
   return settings.copyWith(
-    blur: math.max(
-      settings.blur,
-      settings.frost * GlassFrostBudget.blurPerFrost,
-    ),
+    // LOCAL PATCH (class_score 2026-12-20): 调用方显式设置 blur: 0 时保持 0。
+    //
+    // 原实现无条件把 blur 抬到 max(blur, frost × blurPerFrost)，导致项目里
+    // 「blur: 0, frost: 6」的轻玻璃（成排按钮 / 下拉框 / 输入框，见
+    // lib/widgets/glass_buttons.dart 的 denseGlassButtonSettings）在 standard
+    // 档仍被算成 blur = 1.5；LightweightLiquidGlass.paint 里 blurSigma > 0 就
+    // 会 pushLayer(BackdropFilterLayer)，每个控件各拷一遍整窗画面。实测
+    // 查询页常驻 39–42 个这样的层、低配虚拟机上滚动只有约 9.6 fps。
+    //
+    // 这些控件都位于纯色页面底上，1.5px 的背景模糊没有视觉收益，所以
+    // blur: 0 时不再用 frost 顶替模糊；rimLight / bodyShade 的映射保持不变，
+    // 显式 blur > 0 的玻璃（状态栏、解锁卡片、浮层、底栏）行为完全不变。
+    blur: settings.blur > 0
+        ? math.max(
+            settings.blur,
+            settings.frost * GlassFrostBudget.blurPerFrost,
+          )
+        : 0,
     lightIntensity: (settings.lightIntensity +
             const LiquidGlassSettings().lightIntensity *
                 settings.rimLight.clamp(0.0, 1.0))

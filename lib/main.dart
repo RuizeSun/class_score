@@ -30,6 +30,8 @@ import 'pages/core/pin_setup_page.dart';
 import 'pages/settings/sync_conflict_view.dart';
 import 'pages/settings/update_dialog.dart';
 import 'widgets/motion.dart';
+import 'utils/glass_perf_autopilot.dart';
+import 'utils/glass_perf_probe.dart';
 
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -43,6 +45,9 @@ Future<void> main(List<String> args) async {
   }
 
   await DesktopBarLog.write(DesktopWindowService.mainTag, '主窗口启动，入口参数=$args');
+  // 液态玻璃性能基线探针：只有 --dart-define=GLASS_PERF_PROBE=true 的
+  // profile 构建才会启动，默认构建里是编译期常量裁剪，零开销。
+  GlassPerfProbe.startIfEnabled();
   // Windows 上首次加载 sqlite3.dll 会同步卡住主 isolate，提前到首帧之前做，
   // 这样转圈动画开始后就不会再被数据库初始化打断。
   DatabaseHelper.initializeFfi();
@@ -431,8 +436,14 @@ class _AppEntryState extends State<AppEntry> with WindowListener {
 
     unawaited(_warmGlassAfterFirstFrame());
 
-    // 自动更新：首页稳定后静默检查 GitHub Releases；有新版本才弹窗，失败不打扰。
-    unawaited(_autoCheckForUpdate());
+    if (kGlassPerfProbeEnabled) {
+      // 性能基线探针构建：由自动场景驱动接管界面，不做自动更新检查（避免
+      // 更新弹窗打断场景）。
+      unawaited(GlassPerfAutopilot.runIfEnabled(context));
+    } else {
+      // 自动更新：首页稳定后静默检查 GitHub Releases；有新版本才弹窗，失败不打扰。
+      unawaited(_autoCheckForUpdate());
+    }
   }
 
   /// 启动后的静默更新检查。

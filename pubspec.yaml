@@ -36,9 +36,15 @@ dev_dependencies:
         sdk: flutter
     flutter_lints: ^6.0.0
 
-# 本地修补版 liquid_glass_widgets 1.19.0：只改了按压/回弹弹簧（临界阻尼，
-# 去掉欠阻尼过冲与多次回摆，见 third_party/.../src/engine/stretch.dart 的
-# LOCAL PATCH 注释），其余与 pub.dev 1.19.0 一致。
+# 本地修补版 liquid_glass_widgets 1.19.0（三处 LOCAL PATCH，其余与 pub.dev 1.19.0 一致）：
+#   1) src/engine/stretch.dart：按压/回弹弹簧改临界阻尼，去掉欠阻尼过冲与回摆；
+#   2) widgets/shared/adaptive_glass.dart：_withoutNativeMaterial 在调用方显式
+#      blur:0 时不再按 frost×0.25 抬升 blur，轻玻璃不再每控件推一层 BackdropFilterLayer。
+#   3) widgets/shared/lightweight_liquid_glass.dart：blur=0 时也 push 普通 ContainerLayer
+#      （不是 BackdropFilterLayer），让 shader 在独立图层 canvas 下绘制；否则按钮按压
+#      Transform.scale 时外圈描边与主体错位（2026-11-24 旧问题）。
+# 升级库时必须在新版本上重新应用这三处补丁；test/glass_press_motion_test.dart 与
+# test/glass_perf_guard_test.dart 会捕获回归。
 dependency_overrides:
     liquid_glass_widgets:
         path: third_party/liquid_glass_widgets
