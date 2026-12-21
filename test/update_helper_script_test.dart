@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:class_score/services/update_service.dart';
 
 /// 更新脚本（`_updaterScript`）的源码守卫。
 ///
@@ -218,5 +219,137 @@ void main() {
     final source = File('lib/services/update_service.dart').readAsStringSync();
     expect(source.contains("'-LogCopy'"), isTrue);
     expect(source.contains('class_score_update_last.log'), isTrue);
+  });
+
+  test('payload 相对路径必须按解析后的长路径截取（8.3 短名 TEMP 回归）', () {
+    // 2026-12-21 一体机（TEMP=C:\Users\ADMINI~1\AppData\Local\Temp）：
+    // Get-ChildItem -LiteralPath <短名> 返回的 FullName 是长名
+    // （...\Administrator\...），而 $src 仍是短名，Substring($src.Length) 把
+    // 相对路径截错，报「payload has no class_score.exe」并回滚（restored=0）。
+    // 必须先用 Get-Item 把 $source 解析成长路径，再按 $src.Length + 1 截取。
+    final script = _updaterScript();
+    expect(
+      script,
+      contains(r'try { $source = (Get-Item -LiteralPath $source -Force).FullName } catch {}'),
+      reason: '必须把源目录解析为长路径后再计算相对路径',
+    );
+    final resolveAt =
+        script.indexOf(r'$source = (Get-Item -LiteralPath $source -Force).FullName');
+    final srcAt = script.indexOf(r"$src = $source.TrimEnd('\')");
+    expect(resolveAt, greaterThan(0));
+    expect(srcAt, greaterThan(resolveAt),
+        reason: '解析长路径必须发生在 TrimEnd 取 src 之前');
+    expect(
+      script,
+      isNot(contains(r'$rel = $f.FullName.Substring($src.Length).TrimStart')),
+      reason: '不能再用短名长度的 src 去截长名 FullName',
+    );
+    expect(script, contains(r'$rel = $full.Substring($src.Length + 1)'));
+    expect(
+      script,
+      contains(
+        r"if (-not $full.StartsWith($src + '\', [StringComparison]::OrdinalIgnoreCase))",
+      ),
+      reason: '相对路径必须校验仍在源目录内，否则宁可报错也不能把文件复制到别处',
+    );
+    expect(script, contains('PAYLOAD_MISSING'),
+        reason: 'exe 真的缺失时要留下实际 payload 清单，便于排障');
+  });
+
+  test('等待旧进程必须有上限，不能无限阻塞（PS 5.1 的 Wait-Process 没有 -Timeout）', () {
+    final script = _updaterScript();
+    expect(script, contains(r'while ($waited -lt 30000)'),
+        reason: '旧进程等待必须是带 30 秒上限的轮询');
+    expect(script, contains('WAIT_TIMEOUT'), reason: '超时后要留日志并继续降级，而不是无限等');
+    expect(script, isNot(contains(r'Wait-Process -Id $OldPid')),
+        reason: '不能再用没有超时的 Wait-Process');
+  });
+
+  test('复制后必须校验全部 payload 文件（不只 exe/app.so），并给杀软更长的释放窗口', () {
+    final script = _updaterScript();
+    expect(script, contains('mismatched='));
+    expect(script, contains(r'for ($i = 0; $i -lt 20; $i++)'),
+        reason: '校验重试窗口应扩到 20 次');
+    final verifyAt = script.indexOf('mismatched=');
+    expect(verifyAt, greaterThan(0));
+    final verifySection = script.substring(
+      verifyAt - 1200 < 0 ? 0 : verifyAt - 1200,
+      verifyAt + 900 > script.length ? script.length : verifyAt + 900,
+    );
+    expect(verifySection, contains(r'foreach ($rel in $script:payloadFiles)'),
+        reason: '校验必须遍历完整 payload 清单');
+    expect(script, contains(r"file=' + $rel"));
+  });
+
+  test('启动/清理都要有降级重试，不能一次失败就放弃', () {
+    final script = _updaterScript();
+    expect(script, contains('START_FAILED attempt='), reason: '启动应用失败要重试');
+    expect(script, contains(r'$attempt -lt 3'));
+    expect(script, contains(r'[IO.Directory]::Delete($TempDir, $true)'),
+        reason: '清理失败要有 .NET 兜底');
+    expect(script, contains('CLEANUP_DOTNET_FAILED'));
+  });
+
+  test('解压必须有三级降级链：Expand-Archive → .NET ZipFile → tar.exe', () {
+    final source = File('lib/services/update_service.dart').readAsStringSync();
+    expect(source, contains('extractUpdateZip'));
+    expect(source, contains('Expand-Archive -LiteralPath '));
+    expect(source, contains('[System.IO.Compression.ZipFile]::ExtractToDirectory('));
+    expect(source, contains("Process.run('tar.exe'"));
+    expect(source, contains('-ErrorAction Stop'));
+    expect(source, contains('已依次尝试 Expand-Archive、.NET ZipFile、tar.exe'));
+    expect(source, contains('hasExe()'), reason: '每级解压后都要确认 exe 真的落盘');
+  });
+
+  test('PowerShell 路径参数用单引号转义（防变量与反引号被展开）', () {
+    expect(UpdateService.psQuote(r'C:\Users\a$b\Temp'), r"'C:\Users\a$b\Temp'");
+    expect(UpdateService.psQuote("it's"), "'it''s'");
+    expect(UpdateService.psQuote(r'C:\x`y'), r"'C:\x`y'");
+  });
+
+  test('更新前快照要多级降级（标准目录 → 临时目录 → LOCALAPPDATA），不能静默无快照硬升', () {
+    final source = File('lib/services/update_service.dart').readAsStringSync();
+    final backup = File('lib/services/backup_service.dart').readAsStringSync();
+    expect(source, contains('class_score_preupdate_backups'));
+    expect(source, contains("Platform.environment['LOCALAPPDATA']"));
+    expect(source, contains('createSnapshotIn(dir)'));
+    expect(source, contains('更新前数据库快照失败'));
+    expect(backup, contains('Future<String?> createSnapshotIn(String directory)'));
+    expect(backup, contains(r'_snapshot(path)'),
+        reason: '备用位置内部仍走 VACUUM INTO → 关库复制');
+  });
+
+  test('Dart 侧安装入口的并发/中断/编码/大小校验加固', () {
+    final source = File('lib/services/update_service.dart').readAsStringSync();
+    expect(source, contains(r'class_score_update_helper_$pid.ps1'));
+    final errorAt = source.indexOf("if (text.contains('ERROR'))");
+    expect(errorAt, greaterThan(0));
+    expect(source.substring(errorAt, errorAt + 260), contains('helperProcess.kill()'),
+        reason: '脚本报错时也要结束 helper，不能留孤儿进程');
+    expect(source, contains(r"text.startsWith('\uFEFF')"));
+    expect(source, contains('received != update.assetSizeBytes'));
+  });
+
+  test('自动更新失败时给出可操作的手动安装兜底指引', () {
+    final dialog = File('lib/pages/settings/update_dialog.dart').readAsStringSync();
+    expect('手动下载 release.zip'.allMatches(dialog).length, greaterThanOrEqualTo(2),
+        reason: '错误态与下次启动的结果弹窗都要给手动安装指引');
+  });
+
+  test('快照与回滚阶段也要有重试降级（杀软/占用短暂锁住旧文件时不直接失败）', () {
+    final script = _updaterScript();
+    expect(script, contains('SNAPSHOT_RETRY'));
+    expect(script, contains('snapshot failed after 12 attempts'));
+    expect(script, contains(r'for ($i = 0; $i -lt 12; $i++)'), reason: '快照整轮重试 12 次');
+    expect(script, contains(r'for ($attempt = 0; $attempt -lt 5; $attempt++)'),
+        reason: '回滚逐文件重试 5 次');
+    expect(script, contains(r"if ($msg.Contains('snapshot missing'))"),
+        reason: '快照缺失的文件不该无意义重试');
+    // 快照失败时还没有改动任何程序文件，不应让 catch 去「回滚」半份快照
+    final failAt = script.indexOf('snapshot failed after 12 attempts');
+    expect(failAt, greaterThan(0));
+    final beforeFail = script.substring(failAt - 260, failAt);
+    expect(beforeFail, contains(r'$script:oldFiles = @()'));
+    expect(beforeFail, contains(r'$script:newFiles = @()'));
   });
 }

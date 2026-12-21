@@ -781,6 +781,13 @@ class UpdateService {
       }
       onProgress?.call(received, total);
 
+      // 清单声明了大小就必须对上：即使没有 sha256 附件，也能拦住被截断的下载。
+      if (update.assetSizeBytes > 0 && received != update.assetSizeBytes) {
+        throw Exception(
+          '更新包大小不一致（清单 ${update.assetSizeBytes} 字节，实际收到 $received 字节），已放弃安装。',
+        );
+      }
+
       // 完整性校验：Release 带了 sha256 附件就必须对得上，不对拒装。
       if (update.expectedSha256.isNotEmpty) {
         final digest = await _sha256OfFile(File(savePath));
@@ -798,15 +805,190 @@ class UpdateService {
   }
 
   /// 更新安装前的最后一道保险：强制给数据库做一份一致性快照（VACUUM INTO，
-  /// 不经过 3 分钟节流）。失败不阻塞更新（数据另有 3 分钟一次的自动备份兜底），
-  /// 只记日志。
+  /// 不经过 3 分钟节流）。
+  ///
+  /// **多级降级**（2026-12-21 加固）：不同机器的备份目录可能被占用、只读、
+  /// 磁盘满——升级不能因为「标准备份目录写不进去」就永远卡住。依次尝试：
+  /// 1. 标准备份目录（日常备份同一处，设置页可见可恢复）；
+  /// 2. 系统临时目录下的专用子目录；
+  /// 3. %LOCALAPPDATA%\class_score\preupdate_backups（换一块盘）。
+  /// 每个位置内部仍走 VACUUM INTO → 关库复制的两级快照。
+  /// 只有全部位置都拿不到快照时才中止更新（绝不无快照硬升）。
   static Future<void> createPreUpdateBackup() async {
+    final errors = <String>[];
     try {
       final path = await BackupService.instance.createBackup(force: true);
-      debugPrint('更新前数据库备份：' + (path ?? '失败（沿用自动备份）'));
+      if (path != null && path.isNotEmpty) {
+        debugPrint('更新前数据库备份：$path');
+        return;
+      }
+      errors.add('标准备份目录不可用');
     } catch (error) {
-      debugPrint('更新前数据库备份失败：' + error.toString());
+      errors.add('标准备份目录异常：$error');
     }
+
+    final fallbackDirs = <String>[
+      p.join(Directory.systemTemp.path, 'class_score_preupdate_backups'),
+    ];
+    final localAppData = Platform.environment['LOCALAPPDATA'];
+    if (localAppData != null && localAppData.isNotEmpty) {
+      fallbackDirs.add(p.join(localAppData, 'class_score', 'preupdate_backups'));
+    }
+    for (final dir in fallbackDirs) {
+      try {
+        final path = await BackupService.instance.createSnapshotIn(dir);
+        if (path != null && path.isNotEmpty) {
+          debugPrint('更新前数据库备份（降级到 $dir）：$path');
+          return;
+        }
+        errors.add('$dir 快照失败');
+      } catch (error) {
+        errors.add('$dir 异常：$error');
+      }
+    }
+    throw Exception(
+      '更新前数据库快照失败（已尝试标准备份目录、临时目录、本地应用数据目录），已取消本次更新：${errors.join('；')}',
+    );
+  }
+
+  /// 把任意字符串安全地放进 PowerShell 单引号字面量：内部的单引号写成两个。
+  ///
+  /// 不能用双引号拼命令：PowerShell 双引号里 `$` 会当变量展开（用户名含 `$`
+  /// 的机器上 zip 路径会被截断），反引号还会被当成转义符。单引号字面量里
+  /// 除了 `''` 没有任何转义语义。
+  @visibleForTesting
+  static String psQuote(String value) => "'" + value.replaceAll("'", "''") + "'";
+
+  /// 解压更新包：三级降级，尽量在受限环境下也能装上。
+  /// 1) PowerShell Expand-Archive（主路径，-ErrorAction Stop + 单引号路径）；
+  /// 2) .NET ZipFile.ExtractToDirectory（不依赖 PowerShell 的 Archive 模块）；
+  /// 3) Windows 10 1803+ 自带的 tar.exe（bsdtar，独立于 PowerShell/.NET）。
+  /// 每级失败后清理目标目录再试下一级；最终校验 exe 是否真的落盘。
+  @visibleForTesting
+  Future<void> extractUpdateZip(
+    File zip,
+    String extractDir,
+    String exeName,
+  ) async {
+    final failures = <String>[];
+    Future<void> cleanDir() async {
+      try {
+        final dir = Directory(extractDir);
+        if (await dir.exists()) await dir.delete(recursive: true);
+      } catch (_) {}
+    }
+
+    Future<void> ensureDir() async {
+      try {
+        await Directory(extractDir).create(recursive: true);
+      } catch (_) {}
+    }
+
+    Future<bool> hasExe() async {
+      try {
+        return await File(p.join(extractDir, exeName)).exists();
+      } catch (_) {
+        return false;
+      }
+    }
+
+    String brief(Object? value) {
+      final text =
+          (value ?? '').toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+      return text.length > 300 ? text.substring(0, 300) : text;
+    }
+
+    Future<bool> runAttempt(
+      String label,
+      Future<ProcessResult> Function() run,
+    ) async {
+      try {
+        final result = await run().timeout(const Duration(seconds: 180));
+        final stderrText = result.stderr.toString().trim();
+        final detail = brief(stderrText.isEmpty ? result.stdout : stderrText);
+        if (result.exitCode != 0) {
+          failures.add(
+            '$label 退出码 ${result.exitCode}${detail.isEmpty ? '' : '：$detail'}',
+          );
+          return false;
+        }
+        if (await hasExe()) return true;
+        failures.add(
+          '$label 执行成功但缺少 $exeName${detail.isEmpty ? '' : '：$detail'}',
+        );
+        return false;
+      } on TimeoutException {
+        failures.add('$label 超时（3 分钟）');
+        return false;
+      } on ProcessException catch (error) {
+        failures.add('$label 无法启动：${error.message}');
+        return false;
+      } catch (error) {
+        failures.add('$label 异常：$error');
+        return false;
+      }
+    }
+
+    // 1) PowerShell Expand-Archive（主路径）。
+    await cleanDir();
+    final viaArchive = await runAttempt(
+      'Expand-Archive',
+      () => Process.run('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        'Expand-Archive -LiteralPath ' +
+            psQuote(zip.path) +
+            ' -DestinationPath ' +
+            psQuote(extractDir) +
+            ' -Force -ErrorAction Stop',
+      ]),
+    );
+    if (viaArchive) return;
+
+    // 2) .NET ZipFile：不依赖 PowerShell 的 Archive 模块（模块损坏/被策略禁用时仍可用）。
+    await cleanDir();
+    await ensureDir();
+    final viaDotNet = await runAttempt(
+      '.NET ZipFile',
+      () => Process.run('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        'Add-Type -AssemblyName System.IO.Compression.FileSystem; ' +
+            '[System.IO.Compression.ZipFile]::ExtractToDirectory(' +
+            psQuote(zip.path) +
+            ', ' +
+            psQuote(extractDir) +
+            ')',
+      ]),
+    );
+    if (viaDotNet) return;
+
+    // 3) tar.exe（Windows 10 1803+ 自带 bsdtar，独立于 PowerShell/.NET）。
+    await cleanDir();
+    await ensureDir();
+    final viaTar = await runAttempt(
+      'tar.exe',
+      () => Process.run('tar.exe', ['-xf', zip.path, '-C', extractDir]),
+    );
+    if (viaTar) return;
+
+    final top = <String>[];
+    try {
+      await for (final entity in Directory(extractDir).list(followLinks: false)) {
+        top.add(p.basename(entity.path));
+        if (top.length >= 12) break;
+      }
+    } catch (_) {}
+    throw Exception(
+      '解压更新包失败（已依次尝试 Expand-Archive、.NET ZipFile、tar.exe）：${failures.join('；')}'
+      '（解压目录内容：${top.isEmpty ? '空' : top.join(', ')}）',
+    );
   }
 
   /// 安装更新：解压 -> 写独立更新脚本 -> 启动脚本后立刻退出本进程。
@@ -834,30 +1016,18 @@ class UpdateService {
     final tempDirPath = p.dirname(zip.path);
     final extractDir = p.join(tempDirPath, 'extracted');
 
-    // 1) 解压（PowerShell Expand-Archive，Windows 自带，不引入依赖）
+    // 1) 解压更新包（三级降级：Expand-Archive → .NET ZipFile → tar.exe）
     onStage?.call('正在解压更新包…');
-    final expand = await Process.run(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-Command',
-        'Expand-Archive -LiteralPath "' + zip.path + '" -DestinationPath "' + extractDir + '" -Force',
-      ],
-    );
-    if (expand.exitCode != 0) {
-      throw Exception('解压更新包失败：' + expand.stderr.toString());
-    }
+    await extractUpdateZip(zip, extractDir, exeName);
 
     // 2) 写更新脚本：必须带 UTF-8 BOM（PowerShell 5.1 否则按 GBK 解析，
     //    会把中文注释后的换行吞掉、让脚本静默失效）。
     // 脚本放在系统临时目录根而不是 TempDir 里：执行中的 .ps1 会被占用，
     // 放在 TempDir 内会导致收尾删不掉整个临时目录（实测残留）。
     onStage?.call('正在准备安装程序…');
+    // 文件名带 pid：避免两个实例同时点更新时互相覆盖同一个 .ps1（残留旧脚本也会干扰）。
     final helper = File(
-      p.join(Directory.systemTemp.path, 'class_score_update_helper.ps1'),
+      p.join(Directory.systemTemp.path, 'class_score_update_helper_$pid.ps1'),
     );
     await helper.writeAsBytes(
       <int>[0xEF, 0xBB, 0xBF, ...utf8.encode(_updaterScript)],
@@ -929,6 +1099,10 @@ class UpdateService {
         continue;
       }
       if (text.contains('ERROR')) {
+        // 脚本自己报错时可能还在做恢复/重启旧版，先结束它再抛异常，避免孤儿进程。
+        try {
+          helperProcess.kill();
+        } catch (_) {}
         throw Exception('更新脚本执行失败：' + text.trim());
       }
       if (text.contains('BEGIN')) {
@@ -981,7 +1155,9 @@ class UpdateService {
         p.join(p.dirname(Platform.resolvedExecutable), 'data', 'update_result.txt'),
       );
       if (!await file.exists()) return null;
-      final text = await file.readAsString();
+      // Write-Result 用 UTF8 写入会带 BOM：不去掉的话第一个键名会变成 "\uFEFFtime"。
+      var text = await file.readAsString();
+      if (text.startsWith('\uFEFF')) text = text.substring(1);
       try {
         await file.delete();
       } catch (_) {}
@@ -1090,13 +1266,27 @@ function Restore-ProgramFiles {
         foreach ($rel in $script:oldFiles) {
             $from = Join-Path $script:snapshotDir $rel
             $to = Join-Path $AppDir $rel
-            try {
-                if (-not (Test-Path -LiteralPath $from -PathType Leaf)) { throw ('snapshot missing ' + $rel) }
-                $parent = Split-Path -Parent $to
-                if (-not [string]::IsNullOrEmpty($parent)) { [void][IO.Directory]::CreateDirectory($parent) }
-                Copy-Item -LiteralPath $from -Destination $to -Force -ErrorAction Stop
-                $restored++
-            } catch { $failed++; Write-Log ('ROLLBACK_ITEM_FAILED ' + $rel + ' ' + $_.Exception.Message) }
+            $ok = $false
+            # Per-file retry: a file can be briefly held right after the failed
+            # copy. Do not give up on the first attempt and leave a mixed install.
+            for ($attempt = 0; $attempt -lt 5; $attempt++) {
+                try {
+                    if (-not (Test-Path -LiteralPath $from -PathType Leaf)) { throw ('snapshot missing ' + $rel) }
+                    $parent = Split-Path -Parent $to
+                    if (-not [string]::IsNullOrEmpty($parent)) { [void][IO.Directory]::CreateDirectory($parent) }
+                    Copy-Item -LiteralPath $from -Destination $to -Force -ErrorAction Stop
+                    $ok = $true; break
+                } catch {
+                    $msg = $_.Exception.Message
+                    if ($msg.Contains('snapshot missing')) {
+                        Write-Log ('ROLLBACK_ITEM_FAILED ' + $rel + ' ' + $msg)
+                        break
+                    }
+                    if ($attempt -lt 4) { Start-Sleep -Milliseconds (300 * ($attempt + 1)) }
+                    else { Write-Log ('ROLLBACK_ITEM_FAILED ' + $rel + ' ' + $msg) }
+                }
+            }
+            if ($ok) { $restored++ } else { $failed++ }
         }
         foreach ($rel in $script:newFiles) {
             $to = Join-Path $AppDir $rel
@@ -1108,20 +1298,36 @@ function Restore-ProgramFiles {
     } catch { Write-Log ('ROLLBACK_FAILED ' + $_.Exception.Message) }
 }
 function Start-AppProcess {
-    try {
-        $p = Start-Process -FilePath (Join-Path $AppDir $ExeName) -WorkingDirectory $AppDir -PassThru
-        Write-Log ('STARTED pid=' + $p.Id)
-        return $p
-    } catch {
-        Write-Log ('START_FAILED ' + $_.Exception.Message)
-        return $null
+    # Retry a few times: right after rollback/copy the image can still be held by
+    # antivirus or the shell; one failed Start-Process must not leave no app running.
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        try {
+            $p = Start-Process -FilePath (Join-Path $AppDir $ExeName) -WorkingDirectory $AppDir -PassThru
+            Write-Log ('STARTED pid=' + $p.Id)
+            return $p
+        } catch {
+            Write-Log ('START_FAILED attempt=' + ($attempt + 1) + ' ' + $_.Exception.Message)
+            Start-Sleep -Milliseconds 500
+        }
     }
+    return $null
 }
 Write-Log ('BEGIN oldpid=' + $OldPid + ' app=' + $AppDir + ' exe=' + $ExeName + ' target=' + $TargetVersion)
 try {
     if ($OldPid -gt 0) {
         Write-Log 'WAIT old process'
-        Wait-Process -Id $OldPid -ErrorAction SilentlyContinue
+        # Wait-Process in Windows PowerShell 5.1 has no -Timeout; poll instead.
+        # Never block forever on a hung old process: after 30s log WAIT_TIMEOUT and
+        # continue (the copy stage retries, and on failure the script rolls back).
+        $waited = 0
+        $stillAlive = $true
+        while ($waited -lt 30000) {
+            $stillAlive = $null -ne (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)
+            if (-not $stillAlive) { break }
+            Start-Sleep -Milliseconds 300
+            $waited += 300
+        }
+        if ($stillAlive) { Write-Log ('WAIT_TIMEOUT oldpid=' + $OldPid + ' waited=' + $waited) }
     }
     # Wait until the exe handle is actually released. Waiting on the PID alone is not
     # enough: antivirus and the shell can still hold the image for a while.
@@ -1143,20 +1349,32 @@ try {
     $source = $ExtractDir
     $children = @(Get-ChildItem -LiteralPath $ExtractDir -Force)
     if ($children.Count -eq 1 -and $children[0].PSIsContainer) { $source = $children[0].FullName }
-    Write-Log ('SOURCE ' + $source)
+    # Resolve the source directory to its long path BEFORE deriving relative names.
+    # On the classroom machine TEMP is C:\Users\ADMINI~1\AppData\Local\Temp (8.3 short
+    # name): Get-ChildItem returns FullName in long form (C:\Users\Administrator\...)
+    # even when handed the short path, so Substring($src.Length) with the short-length
+    # $src cut every relative name wrong and the exe looked missing (2026-12-21,
+    # 'payload has no class_score.exe'). Get-Item expands the short name to the long one.
+    try { $source = (Get-Item -LiteralPath $source -Force).FullName } catch {}
+    $src = $source.TrimEnd('\')
+    Write-Log ('SOURCE ' + $src)
 
     # Build the payload manifest (relative paths of the files release.zip ships).
     # Everything else in AppDir (other programs, WebView2 caches, old logs) is
     # none of this updater's business and must never be traversed or touched.
-    $src = $source.TrimEnd('\')
     $payloadFiles = @()
     foreach ($f in @(Get-ChildItem -LiteralPath $src -Recurse -File -Force)) {
-        $rel = $f.FullName.Substring($src.Length).TrimStart('\')
+        $full = $f.FullName
+        if (-not $full.StartsWith($src + '\', [StringComparison]::OrdinalIgnoreCase)) { throw ('payload file outside source: ' + $full) }
+        $rel = $full.Substring($src.Length + 1)
         if (Test-UserDataPath $rel) { Write-Log ('PAYLOAD_SKIP_USERDATA ' + $rel); continue }
         $payloadFiles += $rel
     }
     if ($payloadFiles.Count -eq 0) { throw 'payload is empty' }
-    if (-not ($payloadFiles -contains $ExeName)) { throw ('payload has no ' + $ExeName) }
+    if (-not ($payloadFiles -contains $ExeName)) {
+        Write-Log ('PAYLOAD_MISSING ' + $ExeName + ' got=' + ($payloadFiles -join ','))
+        throw ('payload has no ' + $ExeName)
+    }
     $script:payloadFiles = $payloadFiles
     Write-Log ('PAYLOAD files=' + $payloadFiles.Count)
 
@@ -1165,17 +1383,46 @@ try {
     # do not exist yet so a rollback can delete them again.
     if (Test-Path $script:snapshotDir) { Remove-Item -LiteralPath $script:snapshotDir -Recurse -Force }
     [void][IO.Directory]::CreateDirectory($script:snapshotDir)
-    foreach ($rel in $script:payloadFiles) {
-        $existing = Join-Path $AppDir $rel
-        if (Test-Path -LiteralPath $existing -PathType Leaf) {
-            $dst = Join-Path $script:snapshotDir $rel
-            $dstParent = Split-Path -Parent $dst
-            if (-not [string]::IsNullOrEmpty($dstParent)) { [void][IO.Directory]::CreateDirectory($dstParent) }
-            Copy-Item -LiteralPath $existing -Destination $dst -Force -ErrorAction Stop
-            $script:oldFiles += $rel
-        } else {
-            $script:newFiles += $rel
+    # Snapshot reads every old payload file too. Antivirus or another process can
+    # hold one of them for a few seconds (FileShare.None) - retry the whole pass
+    # instead of giving up on the first failure (2026-12-21: VM lock test showed
+    # an immediate rollback before COPIED). Nothing has been modified yet at this
+    # point, so retrying is completely safe.
+    $snapOk = $false
+    for ($i = 0; $i -lt 12; $i++) {
+        $script:oldFiles = @()
+        $script:newFiles = @()
+        try {
+            foreach ($rel in $script:payloadFiles) {
+                $existing = Join-Path $AppDir $rel
+                if (Test-Path -LiteralPath $existing -PathType Leaf) {
+                    $dst = Join-Path $script:snapshotDir $rel
+                    $dstParent = Split-Path -Parent $dst
+                    if (-not [string]::IsNullOrEmpty($dstParent)) { [void][IO.Directory]::CreateDirectory($dstParent) }
+                    Copy-Item -LiteralPath $existing -Destination $dst -Force -ErrorAction Stop
+                    $script:oldFiles += $rel
+                } else {
+                    $script:newFiles += $rel
+                }
+            }
+            $snapOk = $true; break
+        } catch {
+            $wait = 300 * ($i + 1)
+            if ($wait -gt 1000) { $wait = 1000 }
+            Write-Log ('SNAPSHOT_RETRY attempt=' + ($i + 1) + ' wait=' + $wait + ' file=' + $rel + ' ' + $_.Exception.Message)
+            Start-Sleep -Milliseconds $wait
+            try {
+                if (Test-Path $script:snapshotDir) { Remove-Item -LiteralPath $script:snapshotDir -Recurse -Force }
+                [void][IO.Directory]::CreateDirectory($script:snapshotDir)
+            } catch {}
         }
+    }
+    if (-not $snapOk) {
+        # Nothing in AppDir has been modified yet: clear the rollback lists so
+        # the catch block does not try to restore from a wiped snapshot dir.
+        $script:oldFiles = @()
+        $script:newFiles = @()
+        throw 'snapshot failed after 12 attempts'
     }
     Write-Log ('SNAPSHOT files=' + $script:oldFiles.Count + ' new=' + $script:newFiles.Count)
 
@@ -1207,7 +1454,7 @@ try {
         } catch {
             $wait = 400 * ($i + 1)
             if ($wait -gt 2000) { $wait = 2000 }
-            Write-Log ('COPY_RETRY attempt=' + ($i + 1) + ' wait=' + $wait + ' ' + $_.Exception.Message)
+            Write-Log ('COPY_RETRY attempt=' + ($i + 1) + ' wait=' + $wait + ' file=' + $rel + ' ' + $_.Exception.Message)
             Start-Sleep -Milliseconds $wait
         }
     }
@@ -1218,13 +1465,26 @@ try {
     $destSo = Join-Path (Join-Path $AppDir 'data') 'app.so'
     $verified = $false
     $detail = ''
-    for ($i = 0; $i -lt 10; $i++) {
+    # Verify EVERY payload file, not only exe/app.so: a file skipped by antivirus or
+    # locked mid-copy would otherwise leave a half-new install that still passes the
+    # two-file check. 20 x 500ms gives scanners up to 10s to release the files.
+    for ($i = 0; $i -lt 20; $i++) {
         $exeNow = 0
         try { $exeNow = (Get-Item -LiteralPath $destExe).Length } catch {}
         $soNow = 0
         if ($soBytes -gt 0) { try { $soNow = (Get-Item -LiteralPath $destSo).Length } catch {} }
-        $detail = 'exe=' + $exeNow + '/' + $exeBytes + ' appso=' + $soNow + '/' + $soBytes
-        if ($exeNow -eq $exeBytes -and $soNow -eq $soBytes) { $verified = $true; break }
+        $mismatch = @()
+        foreach ($rel in $script:payloadFiles) {
+            try {
+                $wantLen = (Get-Item -LiteralPath (Join-Path $source $rel)).Length
+                $gotLen = -1
+                try { $gotLen = (Get-Item -LiteralPath (Join-Path $AppDir $rel)).Length } catch {}
+                if ($wantLen -ne $gotLen) { $mismatch += $rel }
+            } catch { $mismatch += $rel }
+        }
+        $detail = 'exe=' + $exeNow + '/' + $exeBytes + ' appso=' + $soNow + '/' + $soBytes + ' mismatched=' + $mismatch.Count
+        if ($mismatch.Count -gt 0) { $detail = $detail + ' [' + (($mismatch | Select-Object -First 5) -join ',') + ']' }
+        if ($exeNow -eq $exeBytes -and $soNow -eq $soBytes -and $mismatch.Count -eq 0) { $verified = $true; break }
         Write-Log ('COPY_VERIFY_RETRY attempt=' + ($i + 1) + ' ' + $detail)
         Start-Sleep -Milliseconds 500
     }
@@ -1285,7 +1545,11 @@ if ($Cleanup) {
         Start-Sleep -Seconds 1
     }
     if (-not $removed) {
-        Write-Log 'CLEANUP_PS_FAILED try rd'
+        Write-Log 'CLEANUP_PS_FAILED try dotnet'
+        try { [IO.Directory]::Delete($TempDir, $true); $removed = $true } catch {}
+    }
+    if (-not $removed) {
+        Write-Log 'CLEANUP_DOTNET_FAILED try rd'
         cmd /c rd /s /q "$TempDir" 2>$null
     }
     Write-Log ('CLEANUP_DONE exists=' + (Test-Path $TempDir))

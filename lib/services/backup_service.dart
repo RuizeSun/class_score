@@ -101,6 +101,46 @@ class BackupService {
     return future.whenComplete(() => _inFlight = null);
   }
 
+  /// 在指定目录生成一份强制快照（更新前降级兜底用：标准备份目录不可写时换目录/换盘）。
+  ///
+  /// 返回快照文件路径；失败返回 null。内部仍走 VACUUM INTO → 关库复制两级兜底，
+  /// 并校验落盘文件存在且非空。该目录只保留最近 5 份 backup_*.db，避免无限堆积。
+  Future<String?> createSnapshotIn(String directory) async {
+    try {
+      final dir = Directory(directory);
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      final stamp = DateTime.now()
+          .toIso8601String()
+          .replaceAll(':', '-')
+          .replaceAll('.', '-');
+      final path = p.join(directory, 'backup_$stamp.db');
+      if (!await _snapshot(path)) return null;
+      final file = File(path);
+      if (!await file.exists() || await file.length() == 0) return null;
+      _throttle.markRun();
+      try {
+        final old = (await dir.list().toList())
+            .whereType<File>()
+            .where((f) =>
+                p.basename(f.path).startsWith('backup_') &&
+                f.path.endsWith('.db'))
+            .toList()
+          ..sort((a, b) => a.path.compareTo(b.path));
+        for (final stale in old.take(old.length > 5 ? old.length - 5 : 0)) {
+          try {
+            await stale.delete();
+          } catch (_) {}
+        }
+      } catch (_) {}
+      return path;
+    } catch (error) {
+      debugPrint('备用位置快照失败：$error');
+      return null;
+    }
+  }
+
   /// 日常写入（记分 / 改规则 / 增删学生…）用的备份入口：**不阻塞调用方**。
   ///
   /// 为什么要延后而不是直接 `unawaited(createBackup())`：

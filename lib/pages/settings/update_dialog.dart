@@ -40,6 +40,7 @@ Future<void> showUpdateResultNotice(
     if (notice.logPath.isNotEmpty) '日志：${notice.logPath}',
     '',
     '应用已回滚到原版本，数据未受影响。',
+    '若反复失败，可手动下载 release.zip 解压覆盖到安装目录（保留 data 文件夹）。',
   ];
   return GlassDialog.show<void>(
     context: context,
@@ -283,10 +284,21 @@ class _UpdateDialogState extends State<_UpdateDialog> {
           ],
         );
       case _UpdatePhase.error:
-        return Text(
-          '更新失败：' + (_error ?? ''),
-          style: theme.textTheme.bodySmall
-              ?.copyWith(color: theme.colorScheme.error),
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '更新失败：' + (_error ?? ''),
+              style: theme.textTheme.bodySmall
+                  ?.copyWith(color: theme.colorScheme.error),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '可点「重试」重新下载安装；若多次失败，请手动下载 release.zip 解压覆盖到安装目录（保留 data 文件夹）。',
+              style: theme.textTheme.bodySmall
+                  ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+            ),
+          ],
         );
     }
   }
