@@ -2,9 +2,8 @@
 
 ## 元信息
 
-- last_verified：2026-12-21，**1.7.8 已发版**（commit `7288c25`，pubspec 1.7.8+34，库版本 13）。工作区含未提交的 2026-12-21 自动更新短名路径修复与健壮性加固（见「自动更新安装器」）以及单实例守卫（见「单实例守卫」）。
+- last_verified：2026-12-21，**1.7.9 已发版**（commit `95defab`，pubspec 1.7.9+35，库版本 13）。1.7.9 含 2026-12-21 的自动更新短名路径修复与健壮性加固（见「自动更新安装器」）以及单实例守卫（见「单实例守卫」）；工作区干净。
 - 测试基线：`flutter test` **523 passed / 1 skipped**；`flutter analyze` 0 error（46 条 info/warning）。
-- 工作区另含未提交的 2026-12-21 单实例守卫（见「单实例守卫」）。
 
 ## 主导航（底部合并胶囊栏）
 
@@ -52,9 +51,9 @@
 - 用户数据（`data\score.db*`、`data\backups\*`、`backups\*`）永不被快照、复制或回滚删除：`Test-UserDataPath` 在 payload 清单阶段跳过并写 `PAYLOAD_SKIP_USERDATA`。回滚只还原旧文件（`oldFiles`），并删除新版本新增的文件（`newFiles`）。
 - **TargetVersion 必须是新版本号**：`update_dialog.dart` 传 `targetVersion: update.latestVersion` 给 `installUpdate`（必填）。之前误用 `PackageInfo.fromPlatform()`（当前运行的旧版），1.7.5→1.7.6 会传 `target=1.7.5+31`，新 exe 复制完必然版本不匹配回滚。
 - 守卫 `test/update_helper_script_test.dart`（15 条）。2026-12-15 用真实脚本 + stub exe 实测：正常前滚、新版秒退回滚（恢复 5 个旧文件 + 删除 2 个新增文件）、版本不匹配回滚均通过；无关深路径目录完好、score.db 未被覆盖。
-- **已装 1.7.5/1.7.6 的一体机仍带着旧更新器**：必须手动把新版 release.zip 解压覆盖到 `D:\Release`（保留 `data\`）一次，修复才会生效。
-- **2026-12-21 修「payload has no class_score.exe」（未提交未发版）**：一体机 TEMP 是 8.3 短名 `C:\Users\ADMINI~1\AppData\Local\Temp`。`Get-ChildItem -LiteralPath <短名>` 返回的 `FullName` 是长名（`C:\Users\Administrator\...`），而 `$src` 仍是短名，`Substring($src.Length)` 把相对路径全部截错 → exe「缺失」→ 回滚（`restored=0`）。修法：算相对路径前 `try { $source = (Get-Item -LiteralPath $source -Force).FullName } catch {}` 统一解析长路径；加 `StartsWith($src + '\')` 越界校验；exe 真缺时写 `PAYLOAD_MISSING` 实际清单。守卫 `test/update_helper_script_test.dart` 增至 16 条。VM（Win10 19045，PS 5.1）实测：短名 `CLASS_~1` 下 1.7.7→1.7.8 前滚成功（`PAYLOAD files=23`、`VERIFY ok`、`VERSION target=1.7.8 installed=1.7.8+34`、`HEALTH True`、`ROLLED_FORWARD`）；长名回归成功；目标版本错→`restored=23` 回滚成功；真缺 exe→`PAYLOAD_MISSING` 后回滚。**教训：Windows 路径按长度截取前必须统一长/短名形态。**
-- **2026-12-21 健壮性加固（未提交未发版）**：面向不同环境做多级降级——
+- **已装 1.7.8 及更早版本的一体机仍带着旧更新器**：必须手动把新版 release.zip 解压覆盖到 `D:\Release`（保留 `data\`）一次，修复才会生效。
+- **2026-12-21 修「payload has no class_score.exe」（已随 1.7.9 发布）**：一体机 TEMP 是 8.3 短名 `C:\Users\ADMINI~1\AppData\Local\Temp`。`Get-ChildItem -LiteralPath <短名>` 返回的 `FullName` 是长名（`C:\Users\Administrator\...`），而 `$src` 仍是短名，`Substring($src.Length)` 把相对路径全部截错 → exe「缺失」→ 回滚（`restored=0`）。修法：算相对路径前 `try { $source = (Get-Item -LiteralPath $source -Force).FullName } catch {}` 统一解析长路径；加 `StartsWith($src + '\')` 越界校验；exe 真缺时写 `PAYLOAD_MISSING` 实际清单。守卫 `test/update_helper_script_test.dart` 增至 16 条。VM（Win10 19045，PS 5.1）实测：短名 `CLASS_~1` 下 1.7.7→1.7.8 前滚成功（`PAYLOAD files=23`、`VERIFY ok`、`VERSION target=1.7.8 installed=1.7.8+34`、`HEALTH True`、`ROLLED_FORWARD`）；长名回归成功；目标版本错→`restored=23` 回滚成功；真缺 exe→`PAYLOAD_MISSING` 后回滚。**教训：Windows 路径按长度截取前必须统一长/短名形态。**
+- **2026-12-21 健壮性加固（已随 1.7.9 发布）**：面向不同环境做多级降级——
   - 解压三级降级 `UpdateService.extractUpdateZip`：Expand-Archive（单引号路径 + `-ErrorAction Stop` + 180s 超时）→ .NET `ZipFile.ExtractToDirectory`（不依赖 Archive 模块）→ `tar.exe -xf`（Win10 1803+ 自带 bsdtar）；每级失败清目录重试，最后校验 exe 落盘。VM Win10 实测三级都可用，含 `$`/`'` 的路径单引号转义可用。集成测试 `test/update_extract_test.dart`（2 条真实调用）。
   - 更新前快照三级降级：标准备份目录 `createBackup(force:true)` → `%TEMP%\class_score_preupdate_backups` → `%LOCALAPPDATA%\class_score\preupdate_backups`（`BackupService.createSnapshotIn(dir)`，内部仍 VACUUM INTO→关库复制，校验非空，保留 5 份）；全部失败才抛异常中止。
   - 脚本等待旧进程改轮询 30s 上限（PS 5.1 的 Wait-Process 无 -Timeout），超时记 `WAIT_TIMEOUT` 后继续（VM 实测 62s 完成前滚）；`Start-AppProcess` 失败重试 3 次；清理临时目录加 `[IO.Directory]::Delete` 兜底。
@@ -63,7 +62,7 @@
   - Dart 侧：helper 文件名带 pid；等待 BEGIN 日志遇 ERROR 也 kill helper；consumeUpdateResult 去 BOM；下载完成后若清单声明 size 则校验实际字节数（无 sha256 时也能拦截断）；更新失败对话框与启动提示加「手动下载 release.zip 解压覆盖安装目录（保留 data）」兜底指引。
   - VM 实测：短名前滚成功（VERIFY mismatched=0 ok=True、VERSION 1.7.8+34、HEALTH True）；WAIT_TIMEOUT 后前滚成功；快照被占用→12 次重试后干净回滚（restored=0 failed=0，约 12s）；VERIFY 抓住非 exe 异常→20 次重试后回滚 restored=22；复制阶段源文件占用→COPY_RETRY×15 file=data\icudtl.dat→回滚 restored=23；三级解压命令 VM 实测可用。
 
-## 单实例守卫（2026-12-21，未提交未发版）
+## 单实例守卫（2026-12-21，已随 1.7.9 发布）
 
 - 同一安装目录只允许一个实例：`windows/runner/single_instance.cpp` 的 `EnsureSingleInstanceOrActivateExisting()`，在 `main.cpp` 的 `wWinMain` 最前面、COM / Flutter 引擎 / 任何窗口之前调用；重复实例直接 `return EXIT_SUCCESS`，不建窗口、不碰数据库、不重复起托盘图标与更新器。
 - 命名互斥量 `Local\ClassScore.SingleInstance.<FNV64(小写长名安装目录)>`：按**安装目录**隔离（不同目录的隔离副本 / 演示库可并存），按登录会话隔离（多用户互不影响）；`GetLongPathNameW` 展开 8.3 短名 + 统一小写，所以同一目录用长名或短名启动仍互斥。互斥量句柄活到进程退出；`CreateMutexW` 失败时 fail open（放行启动，绝不能把程序锁死）。
@@ -72,7 +71,7 @@
 - 诊断日志：`<安装目录>/data/single_instance.log`（`primary mutex=...` / `existing instance detected` / `activated existing hwnd=... visible=1 foreground=1` / `previous instance exited; took over as primary`）；打不开日志文件时静默返回，不影响启动。
 - 守卫 `test/single_instance_test.dart`（9 条）。VM（Win10 19045，PS 5.1）实测全过：正常可见窗口重复打开、最小化后重复打开恢复、隐藏到托盘后显示、离屏（-9000,-9000）拉回、notepad 在前台时夺回前台、主实例退出后重新启动成为主实例、两进程同时启动只活一个、隔离副本并存、短名/长名互斥（两个方向）、不同目录并存；重复实例退出耗时 79–113ms。**注意**：在开发机上测时 DSH 自己的窗口会周期性抢前台，不能用 500ms 后的 `GetForegroundWindow()` 判定，要在第二实例退出后立即采样或看 `single_instance.log` 的 `foreground=1`；外部 `ShowWindow(SW_MINIMIZE)` 在开发机上会立刻被恢复，最小化场景请到 VM 测。
 
-## 2026-12-18 三项清理（未提交未发版）
+## 2026-12-18 三项清理（已随 1.7.8 发布）
 
 - **删除废弃侧栏**：`lib/pages/core/home_nav_rail.dart`、`test/home_nav_rail_test.dart` 与 `home_page.dart` 里的 `_useMergedBottomBar` 开关/旧布局分支已删，主导航只剩底部合并胶囊。
 - **删除记录文案 + 撤销**：`score_record_tile.dart` 的删除确认改为 `GlassDialog`，文案如实写「移入回收站，7 天内可恢复」；`ScoreProvider.deleteScoreRecords` 返回本次新归档的回收站 id，成功后 `showAppToast(action: GlassToastAction('撤销'))` 按 id 调 `restoreRecordFromArchive` 恢复。`showAppToast` 新增可选 `action`，带动作时默认展示 6 秒。守卫 `test/delete_undo_test.dart`（2 条）。
