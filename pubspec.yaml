@@ -1,7 +1,7 @@
 name: class_score
 description: "class_score"
 publish_to: "none"
-version: 1.7.9+35
+version: 1.7.10+36
 
 environment:
     sdk: ^3.11.5
