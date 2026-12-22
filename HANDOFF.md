@@ -2,7 +2,7 @@
 
 ## 元信息
 
-- last_verified：2026-12-22，**1.7.10 已发版**（pubspec 1.7.10+36，库版本 13）。工作区干净。
+- last_verified：2026-12-22，**1.7.10 已发版**（commit `dd00546`，tag 1.7.10，pubspec 1.7.10+36，库版本 13）。工作区干净。
 - 测试基线：`flutter test` **526 passed / 1 skipped**；`flutter analyze` 0 error / 0 warning（38 条 info）。
 - 代码优先于本文；改完必须更新对应条目并把全文压在 6 千字符内（.clinerules）。
 
@@ -10,6 +10,7 @@
 
 - pubspec 版本与 build 各 +1 → 按组分别提交 → 单独 commit 首行 `build: <版本>` 只动 pubspec → push main → CI 打 tag 发 Release（release.zip + .sha256）并镜像 Gitee（update 分支 latest.json）。只有 `build:` 开头触发。
 - 核验：两个 job success；tag 指向 release commit；asset digest 与 .sha256 附件一致；Gitee latest.json 的 version/sha256/size 与资产 Content-Length 一致。PS 5.1 取 GitHub 附件用 `curl.exe -sSL`。
+- 1.7.10：build-windows success，但 mirror-gitee 首次上传 release.zip 时 curl 55 连接重置（`Failed to upload release.zip to Gitee`）→ `scripts/mirror-to-gitee.ps1` 上传改 4 次退避重试 + 失败后回查附件列表避免重复上传（commit `3d38c78`）；用 workflow_dispatch 传 `mirror_version=1.7.10` 补跑成功（run 51095489609），GitHub/Gitee sha256=830c4128…、size=13876617 一致。
 - Flutter 钉 3.47.9（.fvmrc 与 .github/workflows/flutter.yml 同步）。3.50.x 在桌面课表浮窗必现 0xc0000005。
 - CI 在打 tag 前失败且 tag 不存在：`git commit --allow-empty -m 'build: x.y.z'` 重触发，不改 pubspec。CI 缺 unzip 的 tar 垫片见 workflow（heredoc 会撑坏 YAML，用字符串数组拼）。
 
