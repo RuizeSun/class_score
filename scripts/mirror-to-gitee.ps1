@@ -193,8 +193,33 @@ foreach ($file in @($zipPath, $shaPath)) {
     }
     # multipart/form-data via curl.exe: hand-rolling boundaries in PS 5.1 is fragile
     $uploadUrl = "$apiBase/releases/$releaseId/attach_files?access_token=$token"
-    & curl.exe -sS -f -X POST $uploadUrl -F "file=@$file" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Failed to upload $name to Gitee" }
+    # 2026-12-22 1.7.10：上传 13.8MB 的 release.zip 时 Gitee 侧连接被重置（curl 55），
+    # 一次失败就 throw 会让整个镜像标红、latest.json 停在旧版本。这里退避重试；
+    # 每次失败后先回查附件列表——连接重置时服务端可能其实已经收完，避免重复上传。
+    $uploaded = $false
+    for ($attempt = 1; $attempt -le 4; $attempt++) {
+        & curl.exe -sS -f -X POST $uploadUrl -F "file=@$file" | Out-Null
+        if ($LASTEXITCODE -eq 0) { $uploaded = $true; break }
+        Write-Info "$name upload attempt $attempt failed (curl exit $LASTEXITCODE)"
+        if ($attempt -ge 4) { break }
+        Start-Sleep -Seconds (5 * $attempt)
+        try {
+            $after = @(Invoke-RestMethod -Uri "$apiBase/releases/$releaseId/attach_files?access_token=$token")
+            $afterNames = @(
+                $after | ForEach-Object {
+                    if ($_.PSObject.Properties['name']) { $_.name }
+                }
+            )
+            if ($afterNames -contains $name) {
+                Write-Info "$name already present after failed response, treat as uploaded"
+                $uploaded = $true
+                break
+            }
+        } catch {
+            Write-Info "recheck assets failed: $($_.Exception.Message)"
+        }
+    }
+    if (-not $uploaded) { throw "Failed to upload $name to Gitee" }
     Write-Info "$name uploaded"
 }
 
