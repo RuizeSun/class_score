@@ -9,12 +9,10 @@
 // - 世代判据写成 local != remote（少了"两边都非空"），导致新设备第一次
 //   同步就被判成"云端被换过"，一个字节都拉不下来；
 // - syncNow 收尾无条件发 idle，把 needsAttention（三选一）抹掉。
-import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:class_score/database/database_helper.dart';
-import 'package:class_score/services/sync/s3_client.dart';
 import 'package:class_score/services/sync/sync_config_store.dart';
 import 'package:class_score/services/sync/sync_models.dart';
 import 'package:class_score/services/sync/sync_service.dart';

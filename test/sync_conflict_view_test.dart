@@ -6,7 +6,6 @@ import 'dart:io';
 
 import 'package:class_score/database/database_helper.dart';
 import 'package:class_score/pages/settings/sync_conflict_view.dart';
-import 'package:class_score/services/sync/sync_conflict.dart';
 import 'package:class_score/services/sync/sync_models.dart';
 import 'package:class_score/services/sync/sync_repository.dart';
 import 'package:flutter/material.dart';

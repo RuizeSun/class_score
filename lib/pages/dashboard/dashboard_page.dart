@@ -1051,19 +1051,3 @@ String _normalizeTime(String time) {
   final minute = parts.length > 1 ? (int.tryParse(parts[1]) ?? 0) : 0;
   return '${hour.toString().padLeft(2, '0')}:${minute.toString().padLeft(2, '0')}';
 }
-
-// ========== 工具函数 ==========
-String _formatTime(String isoTime) {
-  try {
-    final dt = DateTime.parse(isoTime);
-    final now = DateTime.now();
-    final diff = now.difference(dt);
-
-    if (diff.inMinutes < 1) return '刚刚';
-    if (diff.inHours < 1) return '${diff.inMinutes}分钟前';
-    if (diff.inDays < 1) return '${diff.inHours}小时前';
-    return '${dt.month}/${dt.day} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
-  } catch (_) {
-    return isoTime.substring(5); // 显示 MM-DD
-  }
-}
