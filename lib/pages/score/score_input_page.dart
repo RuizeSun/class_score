@@ -152,34 +152,6 @@ class _ScoreInputPageState extends State<ScoreInputPage>
     return maxCardWidth;
   }
 
-  Future<void> _switchToNextPeriod() async {
-    final confirmed = await GlassDialog.show<bool>(
-      context: context,
-      title: '切换到下一周期',
-      message: '即将切换到下一评分周期，当前周期的评分记录将保留，但下一周期的评分记录将被清空。\n\n确认切换吗？',
-      barrierDismissible: true,
-      actions: [
-        GlassDialogAction(
-          label: '取消',
-          onPressed: () =>
-              Navigator.of(context, rootNavigator: true).pop(false),
-        ),
-        GlassDialogAction(
-          label: '确认切换',
-          isPrimary: true,
-          onPressed: () =>
-              Navigator.of(context, rootNavigator: true).pop(true),
-        ),
-      ],
-    );
-
-    if (confirmed == true) {
-      await context.read<ScoreProvider>().switchToNextPeriod();
-      if (!context.mounted) return;
-      showAppToast(context, message: '已切换到下一评分周期');
-    }
-  }
-
   @override
   void dispose() {
     _scoreController.dispose();
@@ -393,16 +365,34 @@ class _ScoreInputPageState extends State<ScoreInputPage>
     );
     if (confirmed != true) return;
 
+    // 先取 Provider，避免 await 之后再碰 context（页面可能在等待期间被销毁）。
+    final scoreProvider = context.read<ScoreProvider>();
     setState(() => _loading = true);
-    final count = await context.read<ScoreProvider>().batchAddScoreRecords(
-      targetIds: selectedStudents.map((s) => s.id!).toList(),
-      score: score,
-      reason: _quickMode ? '' : _reasonController.text.trim(),
-      scoreItemId: _quickMode ? null : _selectedItemId,
-      customName: _quickMode ? '' : _customNameController.text.trim(),
-      isQuick: _quickMode,
-    );
+    final int count;
+    try {
+      count = await scoreProvider.batchAddScoreRecords(
+        targetIds: selectedStudents.map((s) => s.id!).toList(),
+        score: score,
+        reason: _quickMode ? '' : _reasonController.text.trim(),
+        scoreItemId: _quickMode ? null : _selectedItemId,
+        customName: _quickMode ? '' : _customNameController.text.trim(),
+        isQuick: _quickMode,
+      );
+    } catch (e) {
+      // 写入失败：必须复位 loading（否则提交按钮永久禁用），
+      // 并保留已选学生与输入，让用户可以直接重试。
+      if (!mounted) return;
+      setState(() => _loading = false);
+      _showMsg('评分失败，请重试：$e');
+      return;
+    }
+    if (!mounted) return;
     setState(() => _loading = false);
+    if (count <= 0) {
+      // 一条记录都没写进去：同样不清空输入与已选学生。
+      _showMsg('评分未写入任何记录，请重试');
+      return;
+    }
 
     _scoreController.clear();
     _reasonController.clear();
@@ -411,7 +401,6 @@ class _ScoreInputPageState extends State<ScoreInputPage>
       _selectedItemId = null;
       _selectedStudentIds.clear();
     });
-    if (!context.mounted) return;
     _showMsg('评分完成，成功录入 $count 条记录');
   }
 
