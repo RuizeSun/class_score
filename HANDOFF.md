@@ -2,9 +2,9 @@
 
 ## 元信息
 
-- last_verified：2026-12-27，**1.7.10 已发版**（commit `dd00546`，tag 1.7.10，pubspec 1.7.10+36，库版本 13）；此后工作区有许可证切换改动（未提交）。
-- 许可证：GPL-3.0-or-later（根 LICENSE 为 GNU 官方 GPLv3 全文；README 徽章/许可段同步；发布 zip 随附 LICENSE；third_party/liquid_glass_widgets 仍为上游 MIT）。
-- 测试基线：`flutter test` **526 passed / 1 skipped**；`flutter analyze` 0 error / 0 warning（38 条 info）。
+- last_verified：2026-12-27，**1.7.10 已发版**（tag 1.7.10，pubspec 1.7.10+36，库版本 13）；工作区有未提交的 1.8.0 更新导览改动（CHANGELOG 已写 `## 1.8.0`，未发版）。
+- 许可证：GPL-3.0-or-later（根 LICENSE 为 GNU GPLv3 全文；发布 zip 随附 LICENSE；third_party/liquid_glass_widgets 仍为 MIT）。
+- 测试基线：`flutter test` **567 passed / 1 skipped**；`flutter analyze` 0 error / 0 warning（38 条 info）。
 - 代码优先于本文；改完必须更新对应条目并把全文压在 6 千字符内（.clinerules）。
 
 ## 发版（须用户明确要求）
@@ -27,7 +27,7 @@
 
 ## 顶部留白
 
-- 四个 Tab 首个内容块统一 `appPageTopPadding=28`（lib/theme/app_theme.dart）。新 Tab 必须用常量，不写死数字。
+- 四个 Tab 首个内容块统一 `appPageTopPadding=28`（app_theme.dart）；新 Tab 必须用常量。
 
 ## 解锁面板
 
@@ -43,13 +43,20 @@
 
 - `_updaterScript` 独立 PowerShell；退出走 `TrayService.quitNow()`→TerminateProcess（不能 exit(0)）；复制重试 15 次退避 2s，按字节校验并比 ProductVersion 与 TargetVersion；失败写 data/update_result.txt 启动读一次删。
 - 快照/复制/回滚只按 payload 清单；`data/score.db*`、`data/backups`、`backups` 永不进快照/复制/回滚；TargetVersion 传 `update.latestVersion`。
-- 加固：解压三级（Expand-Archive→ZipFile→tar.exe）；快照三级（标准备份→%TEMP%→%LOCALAPPDATA%）；等旧进程 30s 超时后继续；快照整轮重试 12 次、回滚逐文件 5 次、VERIFY 全 payload 大小比对；路径截取前 Get-Item 解析长路径 + StartsWith 校验（8.3 短名坑）。
+- 加固：解压/快照三级降级、等旧进程 30s、快照重试 12 次/回滚逐文件 5 次、VERIFY 全 payload 大小比对、路径按 Get-Item 长路径截取（8.3 短名坑）。
 - 守卫 test/update_helper_script_test.dart（16 条）、test/update_extract_test.dart。TLS 内置根，不得信任任意证书。
 - **≤1.7.8 的一体机仍带旧更新器**：须手动覆盖 1.7.9+ 的 release.zip（保留 data\）一次。
 
+## 更新导览与 UpdateLog（1.8.0，未发版）
+
+- 唯一数据源：根 `CHANGELOG.md`（pubspec assets 声明，打包进应用）。格式 `## 版本 · 日期` / `### Feat · 新功能` 分组 / `- 条目`（可续行）。发版前在顶部加当前版本段；CI `Verify UpdateLog`（`scripts/extract-release-notes.ps1`）缺段即失败，Gitee 历史补跑回退旧文案。GitHub Release 用 `--notes-file`；Gitee Release body（复用已有 Release 时 PATCH）与 latest.json `notes` 取同一段。
+- 应用内：`update_log.dart`（解析/区间/提取）、`update_guide_service.dart`（触发）、`pages/settings/update_guide_dialog.dart`（面板；设置页分隔线用 `GlassDivider`）、`widgets/update_log_view.dart`（分组视图，发现新版本弹窗共用）。`main.dart` 淡入后先弹导览、再串行自动更新检查（探针构建跳过）。
+- 触发：升级后首次启动弹一次。来源优先 `data/update_from.txt`（更新器覆盖前读旧 exe 版本、校验通过后写、回滚删）→ `last_run_version` → 老用户无记录（启动前 db 已存在）只展示当前版本。同版本/降级/全新安装/无日志不弹；展示后 `markGuideShown` 才写 last_run_version。区间 `(from, current]` 全部有日志版本，新→旧；≤1.7.10 旧更新器不写 update_from。
+- 测试：`update_log_test`、`update_guide_service_test`、`update_guide_dialog_test`、`update_release_notes_test`；`update_helper_script_test` 增 update_from 断言。
+
 ## 单实例守卫（1.7.9）
 
-- `windows/runner/single_instance.cpp` 的 `EnsureSingleInstanceOrActivateExisting()` 在 wWinMain 最前；命名互斥量按安装目录 FNV64（GetLongPathNameW 展开+小写）；重复启动找同 exe 的 FLUTTER_RUNNER_WIN32_WINDOW 窗口激活（含最小化/隐藏/离屏拉回），等主实例 8s 可接管；日志 data/single_instance.log。守卫 test/single_instance_test.dart（9 条）。开发机测前台会被 DSH 抢，看日志 foreground=1；最小化场景去 VM 测。
+- `windows/runner/single_instance.cpp`：命名互斥量按安装目录 FNV64（长路径+小写）；重复启动激活同 exe 主窗口（含最小化/隐藏/离屏拉回），等主实例 8s 可接管；日志 data/single_instance.log。守卫 test/single_instance_test.dart（9 条）。最小化场景去 VM 测。
 
 ## 数据与设置（1.7.6~1.7.9）
 
@@ -70,4 +77,4 @@
 ## 待办 / 待验收
 
 - 一体机手动覆盖 1.7.9+ 后验证自动更新；单实例守卫与底栏观感真机验收。
-- 1.8.0（不加新功能，修已有问题）候选：评分后保留已选学生、记录管理日期/关键词筛选、同步合并差异预览、定时自动备份、快捷键、按筛选导出。
+- 1.8.0（本次改动）：更新导览 + CHANGELOG/Release 更新日志。后续候选：评分后保留已选学生、记录管理日期/关键词筛选、同步合并差异预览、定时自动备份、快捷键、按筛选导出。

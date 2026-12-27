@@ -135,6 +135,15 @@ flutter run -d windows  # 或使用 windows/macos/linux 设备
 - **导入**: 支持从 Excel/CSV 文件导入学生数据
 - **导出**: 支持导出评分记录
 
+## 📝 更新日志
+
+每个版本的更新内容都记录在 [CHANGELOG.md](CHANGELOG.md) 中，并同步展示在：
+
+- **应用内「更新导览」**：更新后首次启动时自动弹出，按 Feat / Fix 分组展示本次更新内容（跨多个版本更新时会列出区间内所有版本的更新）；
+- **[GitHub Releases](https://github.com/RuizeSun/class_score/releases)** 与 **[Gitee Releases](https://gitee.com/RuizeSun/class_score/releases)** 的发布说明。
+
+发版前请先在 `CHANGELOG.md` 顶部新增 `## <版本号> · <日期>` 段落（CI 会校验对应版本段存在，缺失时不会发布）。
+
 ## 🤝 贡献
 
 欢迎提交 Issue 和 Pull Request！
