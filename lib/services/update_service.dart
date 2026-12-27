@@ -185,7 +185,7 @@ class UpdateService {
   /// 检查更新。任何一处失败都会抛 [UpdateCheckException] 并带上逐条原因，
   /// 由调用方原样展示（不要再改回「吞掉异常 + 统一网络错误」）。
   Future<UpdateCheckResult> checkForUpdate() async {
-    final currentVersion = await _currentVersion();
+    final currentVersion = await this.currentVersion();
     if (currentVersion.isEmpty) {
       throw const UpdateCheckException('无法读取本机版本号');
     }
@@ -245,7 +245,8 @@ class UpdateService {
   static String _providerLabel(UpdateProvider provider) =>
       provider == UpdateProvider.gitee ? 'Gitee' : 'GitHub';
 
-  Future<String> _currentVersion() async {
+  /// 读取本机安装的版本号（pubspec version，不含 build 号）；读不到返回空串。
+  Future<String> currentVersion() async {
     try {
       final info = await PackageInfo.fromPlatform();
       return info.version.trim();
@@ -1259,6 +1260,11 @@ function Test-UserDataPath([string]$rel) {
 # rollback, otherwise the old exe would be left next to new-version files.
 function Restore-ProgramFiles {
     Write-Log 'ROLLBACK'
+    # A rolled-back update must not leave the "updated from" marker behind.
+    try {
+        $fromMarker = Join-Path (Join-Path $AppDir 'data') 'update_from.txt'
+        if (Test-Path -LiteralPath $fromMarker) { Remove-Item -LiteralPath $fromMarker -Force }
+    } catch {}
     $restored = 0
     $removed = 0
     $failed = 0
@@ -1358,6 +1364,18 @@ try {
     try { $source = (Get-Item -LiteralPath $source -Force).FullName } catch {}
     $src = $source.TrimEnd('\')
     Write-Log ('SOURCE ' + $src)
+
+    # Remember the version currently installed before any file is overwritten:
+    # the new build reads data/update_from.txt once to show its update guide.
+    $fromVersion = ''
+    try {
+        $oldExe = Join-Path $AppDir $ExeName
+        if (Test-Path -LiteralPath $oldExe) {
+            $oldRaw = [string](Get-Item -LiteralPath $oldExe).VersionInfo.ProductVersion
+            if (-not [string]::IsNullOrWhiteSpace($oldRaw)) { $fromVersion = ($oldRaw -split '\+')[0].Trim() }
+        }
+    } catch {}
+    Write-Log ('FROM_VERSION ' + $fromVersion)
 
     # Build the payload manifest (relative paths of the files release.zip ships).
     # Everything else in AppDir (other programs, WebView2 caches, old logs) is
@@ -1502,6 +1520,14 @@ try {
     if (-not [string]::IsNullOrEmpty($want) -and -not [string]::IsNullOrEmpty($got) -and $want -ne $got) {
         throw ('installed version mismatch: want ' + $want + ' got ' + $got)
     }
+
+    # Install verified: leave the previous version for the new build's update guide.
+    try {
+        $rd = Join-Path $AppDir 'data'
+        if (-not (Test-Path -LiteralPath $rd)) { New-Item -ItemType Directory -Path $rd -Force | Out-Null }
+        [IO.File]::WriteAllText((Join-Path $rd 'update_from.txt'), $fromVersion, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Log ('UPDATE_FROM ' + $fromVersion)
+    } catch { Write-Log ('UPDATE_FROM_WRITE_FAILED ' + $_.Exception.Message) }
 
     $proc = Start-AppProcess
     $healthy = $false

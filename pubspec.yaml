@@ -55,3 +55,6 @@ flutter:
         # Mozilla 可信根证书包：Windows 系统根证书库偏旧的机器（教室一体机）
         # 握手失败时用它兜底，见 lib/services/trusted_roots.dart。
         - assets/cacert.pem
+        # 更新日志：应用内「更新导览」与发现新版本弹窗直接读取同一份文件；
+        # CI 与 Gitee 镜像脚本也读仓库根的这一份作为 Release 说明。
+        - CHANGELOG.md

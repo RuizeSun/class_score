@@ -352,4 +352,31 @@ void main() {
     expect(beforeFail, contains(r'$script:oldFiles = @()'));
     expect(beforeFail, contains(r'$script:newFiles = @()'));
   });
+
+  test('更新成功后写入 data/update_from.txt，回滚时清理，供新版本展示更新导览', () {
+    final script = _updaterScript();
+    expect(script, contains('update_from.txt'));
+    expect(script, contains('FROM_VERSION'));
+    expect(script, contains('UPDATE_FROM '));
+    // 旧版本号必须在覆盖任何程序文件之前读取（快照之后 exe 可能已被换掉）。
+    final fromAt = script.indexOf(r"Write-Log ('FROM_VERSION ' + $fromVersion)");
+    final copyAt = script.indexOf('COPY_RETRY');
+    expect(fromAt, greaterThan(0));
+    expect(copyAt, greaterThan(fromAt), reason: '旧版本号必须在复制新文件之前读取');
+    // 标记必须在复制校验与版本校验都通过之后、启动新进程之前写入。
+    final verifyAt = script.indexOf(r"Write-Log ('VERIFY ' + $detail + ' ok=' + $verified)");
+    final writeAt = script.indexOf('UPDATE_FROM_WRITE_FAILED');
+    final startAt = script.indexOf(r'$proc = Start-AppProcess');
+    expect(verifyAt, greaterThan(0));
+    expect(writeAt, greaterThan(verifyAt), reason: '校验通过前不能写更新来源标记');
+    expect(startAt, greaterThan(writeAt), reason: '新版本启动前必须写好来源标记');
+    // 回滚时删掉标记，避免旧版本（或回滚后的版本）误以为刚刚完成升级。
+    final restoreStart = script.indexOf('function Restore-ProgramFiles {');
+    final restoreEnd = script.indexOf('function Start-AppProcess', restoreStart);
+    expect(restoreStart, greaterThan(0));
+    expect(restoreEnd, greaterThan(restoreStart));
+    final restoreBody = script.substring(restoreStart, restoreEnd);
+    expect(restoreBody, contains('update_from.txt'));
+    expect(restoreBody, contains('Remove-Item'));
+  });
 }

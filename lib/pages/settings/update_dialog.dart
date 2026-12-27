@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../../services/update_service.dart';
+import '../../services/update_log.dart';
 import '../../widgets/glass_buttons.dart';
+import '../../widgets/update_log_view.dart';
 import 'settings_glass.dart';
 
 /// 弹出「发现新版本」对话框。
@@ -192,10 +194,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
               ConstrainedBox(
                 constraints: const BoxConstraints(maxHeight: 260),
                 child: SingleChildScrollView(
-                  child: SelectableText(
-                    notes,
-                    style: theme.textTheme.bodyMedium,
-                  ),
+                  child: _buildNotes(theme, notes),
                 ),
               ),
             ],
@@ -301,5 +300,15 @@ class _UpdateDialogState extends State<_UpdateDialog> {
           ],
         );
     }
+  }
+
+  /// 发布说明优先按更新日志格式渲染（Gitee 清单 / GitHub Release 正文就是
+  /// CHANGELOG 里的对应版本段）；解析不出分组时退回纯文本。
+  Widget _buildNotes(ThemeData theme, String notes) {
+    final groups = parseReleaseNotes(notes);
+    if (groups.isNotEmpty) {
+      return UpdateLogGroupsView(groups: groups, dense: true);
+    }
+    return SelectableText(notes, style: theme.textTheme.bodyMedium);
   }
 }

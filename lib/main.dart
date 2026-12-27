@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
@@ -15,6 +16,7 @@ import 'services/desktop_window_service.dart';
 import 'services/tray_service.dart';
 import 'services/sync/sync_service.dart';
 import 'services/update_service.dart';
+import 'services/update_guide_service.dart';
 import 'services/window_service.dart';
 import 'theme/app_theme.dart';
 import 'widgets/desktop_schedule/desktop_schedule_common.dart';
@@ -29,6 +31,7 @@ import 'pages/core/home_page.dart';
 import 'pages/core/pin_setup_page.dart';
 import 'pages/settings/sync_conflict_view.dart';
 import 'pages/settings/update_dialog.dart';
+import 'pages/settings/update_guide_dialog.dart';
 import 'widgets/motion.dart';
 import 'utils/glass_perf_autopilot.dart';
 import 'utils/glass_perf_probe.dart';
@@ -198,6 +201,9 @@ class _AppEntryState extends State<AppEntry> with WindowListener {
   DesktopScheduleProvider? _desktop;
   AuthProvider? _auth;
 
+  /// 本次启动前本机是否已有数据库：用于识别「首次引入更新导览功能时的老用户」。
+  bool _hadExistingInstall = false;
+
   bool _barVisible = false;
 
   /// 数据就绪标记：加载页只等 Provider 把设置读完。
@@ -279,6 +285,13 @@ class _AppEntryState extends State<AppEntry> with WindowListener {
   /// 从加载页进入主界面的一次启动流程（首帧后调用；失败可从错误页重试）。
   Future<void> _beginStartup() async {
     if (!mounted) return;
+    // 必须在任何 Provider 初始化打开数据库之前判断：数据库文件已存在说明之前
+    // 运行过本应用，本次启动属于升级（来源版本未知时仍展示当前版本导览）。
+    try {
+      _hadExistingInstall = File(DatabaseHelper.instance.dbPath).existsSync();
+    } catch (_) {
+      _hadExistingInstall = false;
+    }
     // 先把 Provider 取出来：下面有 await，之后再碰 context 会触发
     // use_build_context_synchronously（而且 widget 也可能已被销毁）。
     final personalization = context.read<PersonalizationProvider>();
@@ -314,6 +327,11 @@ class _AppEntryState extends State<AppEntry> with WindowListener {
     // 更新检查的来源偏好 / 「上次可用源」存 app_settings：接线一次即可，
     // 之后 UpdateService 自己读写（不接线则偏好只在本次运行内生效）。
     UpdateService.instance.bindSettings(
+      read: (key) => DatabaseHelper.instance.getSetting(key),
+      write: (key, value) => DatabaseHelper.instance.setSetting(key, value),
+    );
+    // 更新导览同样读写 app_settings：记录上次运行版本，识别升级后首次启动。
+    UpdateGuideService.instance.bindSettings(
       read: (key) => DatabaseHelper.instance.getSetting(key),
       write: (key, value) => DatabaseHelper.instance.setSetting(key, value),
     );
@@ -437,12 +455,42 @@ class _AppEntryState extends State<AppEntry> with WindowListener {
     unawaited(_warmGlassAfterFirstFrame());
 
     if (kGlassPerfProbeEnabled) {
-      // 性能基线探针构建：由自动场景驱动接管界面，不做自动更新检查（避免
-      // 更新弹窗打断场景）。
+      // 性能基线探针构建：由自动场景驱动接管界面，不做更新导览与自动更新检查
+      // （避免弹窗打断场景）。
       unawaited(GlassPerfAutopilot.runIfEnabled(context));
     } else {
-      // 自动更新：首页稳定后静默检查 GitHub Releases；有新版本才弹窗，失败不打扰。
-      unawaited(_autoCheckForUpdate());
+      // 升级后先展示更新导览（若需要），再静默检查新版本；两者串行，避免弹窗叠加。
+      unawaited(_runStartupUpdateFlows());
+    }
+  }
+
+  /// 启动后的更新流程：先展示更新导览（升级后首次启动），再做静默更新检查。
+  Future<void> _runStartupUpdateFlows() async {
+    await _maybeShowUpdateGuide();
+    if (!mounted) return;
+    await _autoCheckForUpdate();
+  }
+
+  /// 升级后首次启动展示更新导览；同一版本只展示一次。
+  ///
+  /// 数据来源：打包进应用的 CHANGELOG.md、更新脚本留下的 data/update_from.txt、
+  /// app_settings 里上次运行的版本号。失败只记日志，绝不影响正常启动。
+  Future<void> _maybeShowUpdateGuide() async {
+    try {
+      // 等主页淡入与托盘 / 浮窗接线稳定后再弹，避免和转场动画抢帧。
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+      if (!mounted) return;
+      final current = await UpdateService.instance.currentVersion();
+      if (!mounted || current.isEmpty) return;
+      final guide = await UpdateGuideService.instance.loadPendingGuide(
+        currentVersion: current,
+        hadExistingInstall: _hadExistingInstall,
+      );
+      if (!mounted || guide == null) return;
+      await showUpdateGuideDialog(context, guide);
+      await UpdateGuideService.instance.markGuideShown(guide.currentVersion);
+    } catch (error) {
+      debugPrint('展示更新导览失败：$error');
     }
   }
 
