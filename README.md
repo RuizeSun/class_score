@@ -6,7 +6,7 @@
 
 ![Flutter](https://img.shields.io/badge/Flutter-3.11+-0078D4?logo=flutter)
 ![Dart](https://img.shields.io/badge/Dart-3.11+-0175C2?logo=dart)
-![License](https://img.shields.io/badge/License-MIT-blue.svg)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 
 </div>
 
@@ -141,4 +141,15 @@ flutter run -d windows  # 或使用 windows/macos/linux 设备
 
 ## 📄 许可证
 
-MIT License
+本项目采用 **GNU General Public License v3.0 or later**（GPL-3.0-or-later，SPDX：`GPL-3.0-or-later`），许可证全文见 [LICENSE](LICENSE)。
+
+Copyright (C) 2026 RuizeSun
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+- 分发本软件或其衍生作品时，须随附本许可证副本并提供对应源码。
+- `third_party/liquid_glass_widgets` 等第三方组件仍适用其上游 MIT 许可（与 GPL-3.0 兼容），见各自目录的 `LICENSE` / SPDX 声明。

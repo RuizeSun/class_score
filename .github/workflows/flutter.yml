@@ -126,6 +126,8 @@ jobs:
               shell: bash
               run: |
                   cd build/windows/x64/runner
+                  # GPL-3.0-or-later：分发时须随附许可证副本，发布包内带上 LICENSE
+                  cp "$GITHUB_WORKSPACE/LICENSE" ./Release/LICENSE
                   # 使用 Windows 自带的 7z 压缩（GitHub Actions 环境自带）
                   7z a -tzip release.zip ./Release/*
                   # 完整性校验：客户端下载后先对 sha256，不匹配拒装

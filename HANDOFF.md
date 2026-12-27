@@ -2,7 +2,8 @@
 
 ## 元信息
 
-- last_verified：2026-12-22，**1.7.10 已发版**（commit `dd00546`，tag 1.7.10，pubspec 1.7.10+36，库版本 13）。工作区干净。
+- last_verified：2026-12-27，**1.7.10 已发版**（commit `dd00546`，tag 1.7.10，pubspec 1.7.10+36，库版本 13）；此后工作区有许可证切换改动（未提交）。
+- 许可证：GPL-3.0-or-later（根 LICENSE 为 GNU 官方 GPLv3 全文；README 徽章/许可段同步；发布 zip 随附 LICENSE；third_party/liquid_glass_widgets 仍为上游 MIT）。
 - 测试基线：`flutter test` **526 passed / 1 skipped**；`flutter analyze` 0 error / 0 warning（38 条 info）。
 - 代码优先于本文；改完必须更新对应条目并把全文压在 6 千字符内（.clinerules）。
 
