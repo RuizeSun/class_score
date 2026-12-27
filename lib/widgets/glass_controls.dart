@@ -525,6 +525,18 @@ class GlassSegmentedChoice<T> extends StatelessWidget {
     final selectedIndex = options.indexWhere(
       (option) => option.value == selected,
     );
+    // 库内的分段文字样式是裸 TextStyle（不带 fontFamily），不会继承外层
+    // DefaultTextStyle 的字体——在自定义主题字体（或测试字体）下会掉回引擎
+    // 默认字体，与页面其它文字不一致。这里只把字族透传进去，字号/字重仍由
+    // 库的默认样式决定。
+    final inherited = DefaultTextStyle.of(context).style;
+    final fontStyle =
+        inherited.fontFamily == null && inherited.fontFamilyFallback == null
+        ? null
+        : TextStyle(
+            fontFamily: inherited.fontFamily,
+            fontFamilyFallback: inherited.fontFamilyFallback,
+          );
     return SizedBox(
       width: width ?? (expand ? double.infinity : _defaultWidth),
       height: height,
@@ -540,6 +552,8 @@ class GlassSegmentedChoice<T> extends StatelessWidget {
         onSegmentSelected: (index) => onChanged(options[index].value),
         height: height,
         useOwnLayer: true,
+        selectedTextStyle: fontStyle,
+        unselectedTextStyle: fontStyle,
       ),
     );
   }
