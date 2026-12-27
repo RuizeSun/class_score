@@ -18,6 +18,7 @@ import '../../widgets/glass_controls.dart';
 import '../../widgets/loading_state.dart';
 import 'pin_dialogs.dart';
 import 'update_dialog.dart';
+import 'update_log_dialog.dart';
 import 'settings_common.dart';
 import 'settings_glass.dart';
 
@@ -254,6 +255,12 @@ class _SystemSettingsViewState extends State<SystemSettingsView> {
                   : GlassListTile.chevron,
               onTap: _checkForUpdate,
             ),
+            GlassListTile(
+              leading: const Icon(Icons.history),
+              title: const Text('查看更新日志'),
+              trailing: GlassListTile.chevron,
+              onTap: () => showUpdateLogDialog(context),
+            ),
             SettingsChoiceRow<UpdateSourcePreference>(
               icon: Icons.swap_vert,
               title: '更新源顺序',
@@ -279,6 +286,10 @@ class _SystemSettingsViewState extends State<SystemSettingsView> {
             SettingsHelpEntry(
               label: '检查更新',
               text: '从 Gitee / GitHub Releases 检查并安装新版本；「更新源顺序」决定优先尝试哪个源，失败时自动用另一个兜底。',
+            ),
+            SettingsHelpEntry(
+              label: '查看更新日志',
+              text: '按版本查看历次更新的新功能与修复内容；与「更新导览」和 GitHub / Gitee Release 说明同源（内置 CHANGELOG.md）。',
             ),
           ],
         ),

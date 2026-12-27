@@ -1,8 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../../services/update_guide_service.dart';
-import '../../services/update_log.dart';
 import '../../widgets/glass_buttons.dart';
 import '../../widgets/update_log_view.dart';
 import 'settings_glass.dart';
@@ -88,8 +86,8 @@ class _UpdateGuidePanel extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 for (var i = 0; i < guide.entries.length; i++) ...[
-                  if (i > 0) const _EntryDivider(),
-                  _VersionSection(
+                  if (i > 0) const UpdateLogDivider(),
+                  UpdateLogEntryView(
                     entry: guide.entries[i],
                     mutedStyle: muted,
                     showDate: guide.entries.length > 1,
@@ -115,70 +113,6 @@ class _UpdateGuidePanel extends StatelessWidget {
             ],
           ),
         ),
-      ],
-    );
-  }
-}
-
-class _EntryDivider extends StatelessWidget {
-  const _EntryDivider();
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 16),
-      child: GlassDivider(
-        height: 1,
-        thickness: 1,
-        color: Theme.of(context).colorScheme.outlineVariant.withValues(
-          alpha: 0.5,
-        ),
-      ),
-    );
-  }
-}
-
-class _VersionSection extends StatelessWidget {
-  const _VersionSection({
-    required this.entry,
-    required this.mutedStyle,
-    required this.showDate,
-  });
-
-  final UpdateLogEntry entry;
-  final TextStyle? mutedStyle;
-
-  /// 跨多个版本时才在每个版本号旁标注日期，避免单个版本时显得冗杂。
-  final bool showDate;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final date = entry.date.trim();
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.baseline,
-          textBaseline: TextBaseline.alphabetic,
-          children: [
-            Text(
-              entry.version,
-              style: TextStyle(
-                fontSize: 24,
-                fontWeight: FontWeight.w600,
-                color: scheme.onSurface,
-              ),
-            ),
-            if (showDate && date.isNotEmpty) ...[
-              const SizedBox(width: 10),
-              Text(date, style: mutedStyle),
-            ],
-          ],
-        ),
-        const SizedBox(height: 12),
-        UpdateLogGroupsView(groups: entry.groups),
       ],
     );
   }

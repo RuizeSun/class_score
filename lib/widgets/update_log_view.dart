@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 
 import '../services/update_log.dart';
 
@@ -18,6 +19,82 @@ Color updateLogKindColor(BuildContext context, String kind) {
       return scheme.onSurfaceVariant;
     default:
       return scheme.onSurfaceVariant;
+  }
+}
+
+/// 单个版本的更新日志：版本号（+ 可选日期）与分组条目。
+///
+/// 「更新导览」「查看更新日志」与「发现新版本」弹窗共用；
+/// 只负责正文，不包含外层滚动与弹窗壳。
+class UpdateLogEntryView extends StatelessWidget {
+  const UpdateLogEntryView({
+    super.key,
+    required this.entry,
+    this.showDate = true,
+    this.mutedStyle,
+  });
+
+  final UpdateLogEntry entry;
+
+  /// 是否在版本号旁显示日期；单个版本的导览可隐藏以保持简洁。
+  final bool showDate;
+
+  /// 日期使用的次要文字样式；缺省按主题推导。
+  final TextStyle? mutedStyle;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final date = entry.date.trim();
+    final muted = mutedStyle ??
+        theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.baseline,
+          textBaseline: TextBaseline.alphabetic,
+          children: [
+            Text(
+              entry.version,
+              style: TextStyle(
+                fontSize: 24,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurface,
+              ),
+            ),
+            if (showDate && date.isNotEmpty) ...[
+              const SizedBox(width: 10),
+              Text(date, style: muted),
+            ],
+          ],
+        ),
+        const SizedBox(height: 12),
+        UpdateLogGroupsView(groups: entry.groups),
+      ],
+    );
+  }
+}
+
+/// 更新日志相邻两个版本之间的玻璃分隔线。
+class UpdateLogDivider extends StatelessWidget {
+  const UpdateLogDivider({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 16),
+      child: GlassDivider(
+        height: 1,
+        thickness: 1,
+        color: Theme.of(context)
+            .colorScheme
+            .outlineVariant
+            .withValues(alpha: 0.5),
+      ),
+    );
   }
 }
 

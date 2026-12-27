@@ -141,6 +141,20 @@ class UpdateGuideService {
     await _writeSetting(lastRunVersionKey, current);
   }
 
+  /// 读取全部更新日志（按版本从新到旧），用于设置页「查看更新日志」入口。
+  ///
+  /// 读取或解析失败时返回空列表，由界面显示空状态，不抛给调用方。
+  Future<List<UpdateLogEntry>> loadAllLogs() async {
+    final markdown = await _loadChangelog();
+    if (markdown == null) return const [];
+    try {
+      return parseUpdateLog(markdown);
+    } catch (error) {
+      debugPrint('解析内置更新日志失败：$error');
+      return const [];
+    }
+  }
+
   /// 更新导览的纯逻辑判定（便于单测，不触碰文件、设置与 assets）。
   ///
   /// 规则：
