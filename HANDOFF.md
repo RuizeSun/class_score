@@ -2,8 +2,8 @@
 
 ## 元信息
 
-- last_verified：2026-12-28，**1.7.10 已发版**（pubspec 1.7.10+36，库版本 13）；工作区 1.8.0 改动未提交。
-- 许可证：GPL-3.0-or-later（根 LICENSE 为 GPLv3 全文；发布 zip 随附 LICENSE；third_party/liquid_glass_widgets 仍 MIT）。
+- last_verified：2026-12-28，**1.8.0 已发版**（tag 1.8.0，pubspec 1.8.0+37，库版本 13）；工作区干净。
+- 许可证：GPL-3.0-or-later（根 LICENSE 为 GPLv3 全文，随发布 zip；third_party/liquid_glass_widgets 仍 MIT）。
 - 测试基线：`flutter test` **572 passed / 1 skipped**；`flutter analyze` 0 error / 0 warning（38 条 info）。
 - 代码优先于本文；改完更新对应条目，全文 ≤6000 字符（.clinerules）。
 
@@ -12,7 +12,8 @@
 - pubspec 版本与 build 各 +1 → 分组提交 → 单独 commit 首行 `build: <版本>`（只动 pubspec）→ push main → CI 打 tag 发 Release（release.zip + .sha256）并镜像 Gitee（update 分支 latest.json）。只有 `build:` 开头触发。
 - 核验：两个 job success；tag 指向 release commit；asset digest=.sha256 附件；Gitee latest.json 的 version/sha256/size 与资产 Content-Length 一致。PS 5.1 取 GitHub 附件用 `curl.exe -sSL`。
 - Flutter 钉 3.47.9（.fvmrc 与 workflow 同步）；3.50.x 桌面课表浮窗必现 0xc0000005。
-- CI 打 tag 前失败且无 tag：`git commit --allow-empty -m 'build: x.y.z'` 重触发，不改 pubspec。CI 缺 unzip 用 tar 垫片（见 workflow）。
+- CI 打 tag 前失败且无 tag：`git commit --allow-empty -m 'build: x.y.z'` 重触发，不改 pubspec。CI 缺 unzip 用 tar 垫片。
+- 1.8.0：CI run 52138336186 两 job success；sha256=04d24e18…、size=13939916，GitHub/Gitee 一致。
 
 ## 主导航（底部合并胶囊栏）
 
@@ -46,7 +47,7 @@
 - 守卫 test/update_helper_script_test.dart（16 条）、test/update_extract_test.dart。TLS 内置根，不信任任意证书。
 - **≤1.7.8 一体机带旧更新器**：须手动覆盖 1.7.9+ release.zip（保留 data\）一次。
 
-## 更新导览与 UpdateLog（1.8.0，未发版）
+## 更新导览与 UpdateLog（1.8.0）
 
 - 唯一数据源：根 `CHANGELOG.md`（assets 打包）。格式 `## 版本 · 日期` / `### Feat · 新功能` / `- 条目`。发版前在顶部加当前版本段；CI `Verify UpdateLog`（`scripts/extract-release-notes.ps1`）缺段即失败。GitHub Release 用 `--notes-file`；Gitee Release body 与 latest.json `notes` 取同一段。
 - 应用内：`update_log.dart`（解析/区间/提取）、`update_guide_service.dart`（触发）、`update_guide_dialog.dart`（导览面板）、`update_log_dialog.dart`（查看更新日志）、`update_log_view.dart`（共用分组/版本视图）。`main.dart` 淡入后先弹导览、再串行自动更新检查（探针构建跳过）。
@@ -54,7 +55,7 @@
 - 设置页入口：关于与更新 → 「查看更新日志」→ `pages/settings/update_log_dialog.dart`（`UpdateGuideService.loadAllLogs`），与导览共用 `UpdateLogEntryView` / `UpdateLogDivider`（`widgets/update_log_view.dart`）。
 - 测试：update_log / update_guide_service / update_guide_dialog / update_log_dialog / update_release_notes；update_helper_script_test 增 update_from 断言。
 
-## 图表分析页（1.8.0，未发版）
+## 图表分析页（1.8.0）
 
 - `analysis_detail_page.dart`：顶栏改轻玻璃胶囊（GlassContainer + denseGlassButtonSettings + GlassIconAction 返回），不用 Material AppBar。
 - `analysis_page.dart`：全页 `_GlassPanel`（GlassContainer r24、useOwnLayer、standard、blur 0/frost 6），去 Material Card/VerticalDivider；≥960 宽左 3 右 2、窄屏堆叠；筛选区一卡 + Wrap；环形图 + 中心总量 + 纵向图例；右栏总分/日均 `_MetricTile`；记录复用 `ScoreRecordTile`；空态 `_EmptyState`；饼图包 RepaintBoundary。
@@ -83,5 +84,4 @@
 
 ## 待办 / 待验收
 
-- 一体机覆盖 1.7.9+ 后验证自动更新；单实例守卫与底栏真机验收。
-- 1.8.0（本次改动）：更新导览 + CHANGELOG/Release 更新日志 + 设置页「查看更新日志」+ 图表分析页玻璃重构。后续候选：评分后保留已选学生、记录管理日期/关键词筛选、定时自动备份、快捷键、按筛选导出。
+- 一体机覆盖 1.7.9+ 后验证自动更新；单实例守卫与底栏真机验收。后续候选：评分后保留已选学生、记录管理日期/关键词筛选、定时自动备份、快捷键、按筛选导出。
