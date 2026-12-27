@@ -79,6 +79,25 @@ $tag = $version
 
 Write-Section "Gitee mirror $repo version $version"
 
+# ---------- 1b. Release notes from CHANGELOG.md ----------
+# Same source as the GitHub Release and the in-app update guide. Historical
+# versions without a CHANGELOG section (backfill) fall back to the old text.
+$changelogPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'CHANGELOG.md'
+$notes = ''
+try {
+    $extractor = Join-Path $PSScriptRoot 'extract-release-notes.ps1'
+    $notes = (& $extractor -Version $version -ChangelogPath $changelogPath -AllowMissing) -join "`n"
+} catch {
+    Write-Info "reading CHANGELOG failed (non-fatal): $($_.Exception.Message)"
+}
+$notes = $notes.Trim()
+if ([string]::IsNullOrWhiteSpace($notes)) {
+    $notes = "Automated release for version $version"
+    Write-Info 'CHANGELOG.md has no section for this version, using fallback release notes'
+} else {
+    Write-Info ("release notes: {0} chars from CHANGELOG.md" -f $notes.Length)
+}
+
 # ---------- 2. Locate artifacts ----------
 $zipPath = Join-Path $distDir 'release.zip'
 $shaPath = Join-Path $distDir 'release.zip.sha256'
@@ -142,7 +161,7 @@ $headers = @{ 'Content-Type' = 'application/json;charset=UTF-8' }
 $releaseBody = @{
     tag_name         = $tag
     name             = "Release $version"
-    body             = "Automated release for version $version"
+    body             = $notes
     target_commitish = 'main'
 } | ConvertTo-Json -Compress
 
@@ -168,6 +187,19 @@ $releaseId = $null
 if ($release.PSObject.Properties['id']) { $releaseId = $release.id }
 if ($null -eq $releaseId) { throw 'Gitee returned a Release without an id' }
 Write-Info "Release id=$releaseId"
+
+# Keep the Release description in sync with CHANGELOG.md even when reusing an
+# existing Release (workflow_dispatch backfill of an older version).
+try {
+    $patchBody = @{
+        name = "Release $version"
+        body = $notes
+    } | ConvertTo-Json -Compress
+    Invoke-RestMethod -Method Patch -Uri "$apiBase/releases/$releaseId?access_token=$token" -Headers $headers -Body $patchBody | Out-Null
+    Write-Info 'Release notes synced'
+} catch {
+    Write-Info "updating Release notes failed (non-fatal): $($_.Exception.Message)"
+}
 
 # ---------- 5. Upload assets (skip when present) ----------
 Write-Section 'Upload Release assets'
@@ -229,7 +261,7 @@ $downloadUrl = "https://gitee.com/$owner/$repoName/releases/download/$tag/releas
 $manifest = [ordered]@{
     version      = $version
     tag          = $tag
-    notes        = "Automated release for version $version"
+    notes        = $notes
     download_url = $downloadUrl
     sha256       = $shaValue.ToLower()
     size         = $zipSize

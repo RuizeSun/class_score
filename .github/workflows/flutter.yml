@@ -120,6 +120,28 @@ jobs:
                   echo "VERSION=$VERSION" >> $GITHUB_ENV
                   echo "version=$VERSION" >> $GITHUB_OUTPUT
 
+            # ---------- 校验 UpdateLog ----------
+            #
+            # 每次发版必须带 UpdateLog：CHANGELOG.md 里要有 `## <版本号>` 段落。
+            # 缺了就在打包前直接失败，不要发出一个没有更新说明的 Release。
+            # 非发版提交（VERSION 为空）直接跳过。
+            - name: Verify UpdateLog
+              shell: pwsh
+              env:
+                  VERSION: ${{ steps.extract_version.outputs.version }}
+                  NOTES_FILE: ${{ runner.temp }}/release-notes.md
+              run: |
+                  $ErrorActionPreference = 'Stop'
+                  if ([string]::IsNullOrWhiteSpace($env:VERSION)) {
+                    Write-Output 'Not a release commit, skip UpdateLog check.'
+                    exit 0
+                  }
+                  & ./scripts/extract-release-notes.ps1 -Version $env:VERSION -OutFile $env:NOTES_FILE
+                  if (-not (Test-Path -LiteralPath $env:NOTES_FILE)) {
+                    throw "UpdateLog check failed: no notes extracted for $($env:VERSION)"
+                  }
+                  Write-Output "UpdateLog found for $($env:VERSION)"
+
             # ======== 新增：压缩 Release 文件夹 ========
             - name: Package Release
               if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -138,6 +160,7 @@ jobs:
               if: github.event_name == 'push' && github.ref == 'refs/heads/main'
               env:
                   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  NOTES_FILE: ${{ runner.temp }}/release-notes.md
               shell: bash
               run: |
                   VERSION="${{ steps.extract_version.outputs.version }}"
@@ -155,10 +178,21 @@ jobs:
                   git tag "$TAG"
                   git push origin "$TAG"
 
+                  # 发布说明取 CHANGELOG.md 的对应版本段（Verify UpdateLog 已写入
+                  # NOTES_FILE）；文件为空时回退旧文案（兼容历史补跑）。
+                  NOTES_ARGS=(--notes "Automated release for version $VERSION")
+                  # runner.temp 在 Windows 上是 D:\a\_temp 形式：bash 的 [ -s ] 需要
+                  # POSIX 路径，而 gh.exe 接收原生 Windows 路径，各转一次更稳。
+                  NOTES_POSIX="$(cygpath -u "$NOTES_FILE" 2>/dev/null || echo "$NOTES_FILE")"
+                  if [ -s "$NOTES_POSIX" ]; then
+                    NOTES_WIN="$(cygpath -w "$NOTES_POSIX" 2>/dev/null || echo "$NOTES_POSIX")"
+                    NOTES_ARGS=(--notes-file "$NOTES_WIN")
+                  fi
+
                   # ======== 修改：上传 ZIP 文件，而非文件夹 ========
                   gh release create "$TAG" \
                     --title "Release $VERSION" \
-                    --notes "Automated release for version $VERSION" \
+                    "${NOTES_ARGS[@]}" \
                     --target "${{ github.sha }}" \
                     build/windows/x64/runner/release.zip \
                     build/windows/x64/runner/release.zip.sha256
